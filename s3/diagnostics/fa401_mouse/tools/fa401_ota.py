@@ -1,0 +1,206 @@
+"""Provision and update a FA401-C over Windows Bluetooth LE (Python 3.11+)."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import time
+from uuid import UUID
+
+
+def uuid(number):
+    return UUID(f"3fac000{number}-ae7e-4c66-8f23-1d084a015401")
+
+
+def provision(port, path):
+    import serial
+
+    with serial.Serial(port=None, baudrate=115200, timeout=0.3) as uart:
+        uart.port, uart.dtr, uart.rts = port, False, False
+        uart.open()
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            uart.write(b"o")
+            for _ in range(8):
+                line = uart.readline()
+                match = re.search(rb"FA401-OTA ([\da-fA-F:]{17}) (\w+) ([\da-fA-F]{32})", line)
+                if match:
+                    address, slot, key = (s.decode() for s in match.groups())
+                    credentials = {"address": address.upper(), "key": key}
+                    if path.exists() and json.loads(path.read_text()) != credentials:
+                        raise ValueError("Key file belongs to another board or provisioning; use a new file")
+                    path.write_text(json.dumps(credentials) + "\n", encoding="ascii")
+                    print(f"{credentials['address']} running {slot}; credentials saved in {path}")
+                    return
+    raise RuntimeError("No OTA credential response from the wired firmware")
+
+
+def application(path):
+    image = path.read_bytes()
+    if not (256 <= len(image) <= 0x140000 and image[0] == 0xE9
+            and int.from_bytes(image[12:14], "little") == 9 and image[23] == 1
+            and b"FA401-OTA %s %s %s trial-v2" in image):
+        raise ValueError("Expected FA401-C ESP32-S3 application .ino.bin with OTA trial confirmation")
+    if hashlib.sha256(image[:-32]).digest() != image[-32:]:
+        raise ValueError("Application SHA-256 mismatch")
+    return image
+
+
+def checked(result, operation):
+    if int(result.status) != 0:
+        raise RuntimeError(f"{operation}: {result.status.name} (ATT {result.protocol_error})")
+    return result
+
+
+@asynccontextmanager
+async def connect(address, pair):
+    from winrt.windows.devices.bluetooth import BluetoothCacheMode, BluetoothLEDevice
+    from winrt.windows.devices.enumeration import DevicePairingResultStatus
+
+    uncached = BluetoothCacheMode.UNCACHED
+    device = await BluetoothLEDevice.from_bluetooth_address_async(int(address.replace(":", ""), 16))
+    if not device:
+        raise RuntimeError("Windows has not discovered this device; pair FA401 Touchpad in Bluetooth settings")
+    service = None
+    try:
+        pairing = device.device_information.pairing
+        if pair and not pairing.is_paired:
+            result = await pairing.pair_async()
+            if result.status not in (DevicePairingResultStatus.PAIRED, DevicePairingResultStatus.ALREADY_PAIRED):
+                raise RuntimeError(f"Pair FA401 Touchpad in Windows Bluetooth settings: {result.status.name}")
+        # Windows can return SUCCESS with an empty list for a few seconds
+        # after an existing paired HID device acquires a new GATT service.
+        for attempt in range(8):
+            found = checked(await device.get_gatt_services_for_uuid_async(uuid(1), uncached), "discover OTA")
+            if len(found.services):
+                service = found.services[0]
+                break
+            if attempt < 7:
+                await asyncio.sleep(1)
+        if not service:
+            raise RuntimeError("OTA service absent on target")
+        chars = checked(await service.get_characteristics_async(uncached), "discover characteristics")
+        handles = {ch.uuid: ch for ch in chars.characteristics}
+        yield Link(handles, max(23, service.session.max_pdu_size))
+    finally:
+        if service:
+            service.close()
+        device.close()
+
+
+class Link:
+    def __init__(self, handles, mtu):
+        self.handles, self.mtu = handles, mtu
+
+    async def state(self, expected=None):
+        from winrt.windows.devices.bluetooth import BluetoothCacheMode
+
+        result = checked(await self.handles[uuid(4)].read_value_async(BluetoothCacheMode.UNCACHED), "read OTA status")
+        raw = bytes(result.value)
+        if len(raw) != 40 or raw[0] not in (1, 2):
+            raise RuntimeError("Unexpected OTA protocol/version")
+        phase, offset = chr(raw[1]), int.from_bytes(raw[4:8], "little")
+        if expected and phase != expected:
+            raise RuntimeError(f"OTA state {phase}, error {chr(raw[2]) if raw[2] else '-'}, bytes {offset}")
+        return phase, offset, raw[3], raw[8:]
+
+    async def write(self, number, payload):
+        from winrt.windows.devices.bluetooth.genericattributeprofile import GattWriteOption
+        from winrt.windows.storage.streams import Buffer
+
+        buf = Buffer(len(payload))
+        buf.length = len(payload)
+        memoryview(buf)[:] = payload
+        checked(await self.handles[uuid(number)].write_value_with_result_async(buf, GattWriteOption.WRITE_WITH_RESPONSE),
+                "write OTA")
+
+
+async def upload(link, image, key):
+    _, _, old_slot, _ = await link.state()
+    await link.write(2, b"S" + len(image).to_bytes(3, "little") + key)
+    _, offset, _, _ = await link.state("W")
+    if offset:
+        raise RuntimeError("Transfer did not start at offset zero")
+    try:
+        chunk = min(link.mtu - 7, 240)
+        print(f"MTU {link.mtu}, {len(image)} bytes, previous slot app{old_slot-16}", flush=True)
+        progress = 0
+        for i in range(0, len(image), chunk):
+            block = image[i:i+chunk]
+            await link.write(3, i.to_bytes(4, "little") + block)
+            percent = (i + len(block)) * 100 // len(image)
+            if percent >= progress + 10:
+                _, accepted, _, _ = await link.state("W")
+                if accepted != i + len(block):
+                    raise RuntimeError(f"Device accepted only {accepted} bytes")
+                print(f"{percent}%", flush=True)
+                progress = percent
+        await link.write(2, b"V")
+        _, count, _, digest = await link.state("V")
+        if digest != image[-32:] or count != len(image):
+            raise RuntimeError("On-device SHA-256 or image length mismatch")
+    except BaseException:
+        await link.write(2, b"A")
+        raise
+    await link.write(2, b"C")
+    return old_slot
+
+
+async def wireless(args):
+    image = application(args.image) if args.command == "upload" else None
+    credentials = json.loads(args.key_file.read_text())
+    address = credentials["address"]
+    async with connect(address, pair=image is not None) as link:
+        if image is None:
+            phase, count, slot, digest = await link.state()
+            other = "fallback" if phase == "T" else "alternate"
+            print(f"{address} phase={phase} slot=app{slot-16} {other}=app{(slot-16)^1} "
+                  f"bytes={count} SHA256={digest.hex()} MTU={link.mtu}")
+            return
+        old_slot = await upload(link, image, bytes.fromhex(credentials["key"]))
+    last = "no response"
+    confirmation_sent = False
+    deadline = time.monotonic() + 100
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        try:
+            async with asyncio.timeout(10), connect(address, pair=False) as link:
+                phase, _, slot, digest = await link.state()
+                last = f"running app{slot-16}, phase={phase}, SHA256={digest.hex()}"
+                if slot == old_slot or digest != image[-32:]:
+                    continue
+                if phase == "T":
+                    confirmation_sent = True
+                    await link.write(2, b"F" + bytes.fromhex(credentials["key"]))
+                    phase, _, slot, digest = await link.state()
+                if confirmation_sent and phase == "I" and slot != old_slot and digest == image[-32:]:
+                    print(f"Reboot verified over BLE: app{slot-16}, trial confirmed, SHA256={digest.hex()}")
+                    return
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            last = str(exc)
+    raise RuntimeError(f"Image committed; reboot unconfirmed: {last}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--key-file", required=True, type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("key").add_argument("port")
+    commands.add_parser("status")
+    commands.add_parser("upload").add_argument("image", type=Path)
+    args = parser.parse_args()
+    if args.command == "key":
+        provision(args.port, args.key_file)
+    else:
+        asyncio.run(wireless(args))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        sys.exit(str(exc))
