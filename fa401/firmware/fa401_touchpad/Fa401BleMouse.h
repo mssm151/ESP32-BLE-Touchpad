@@ -354,13 +354,6 @@ public:
   bool pumpTouch() {
     if (!precisionReady()) { packetPending=secondaryRelease=false; return true; }
     if (!packetPending) return true;
-    // Pace continuous motion to ~1 report per 7.5 ms BLE connection interval,
-    // but always deliver lifts (count==0 or any tip-off) and button changes immediately.
-    bool urgent = (scan.count == 0) || (scan.buttons != lastTouchButtons);
-    for (unsigned i = 0; !urgent && i < scan.count; ++i) {
-      if (!(scan.contacts[i][0] & 2)) urgent = true;
-    }
-    if (!urgent && uint32_t(millis()-lastTouchSend) < 7) return true;
     uint8_t report[fa401_ptp::blePtpReportSize]{};
     for (unsigned i = 0; i < 5 && i < scan.count; ++i) {
       const uint8_t *source = scan.contacts[i];
