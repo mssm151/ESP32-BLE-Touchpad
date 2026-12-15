@@ -46,7 +46,7 @@ public:
 #ifdef FA401_IRQ_BENCH
   void phyCommand(int command) {
     if (command == 'z') {
-      Serial.printf("ble-hid: input_value_handle=0x%04X\n", input->getHandle());
+      Serial.printf("ble-hid: input_value_handle=0x%04X\n", input ? input->getHandle() : 0u);
       linkDiag.read(connection.load());
     }
     else linkDiag.request(connection.load(), unsigned(command-'0'));
@@ -69,35 +69,32 @@ public:
     // Bump the product ID whenever the report layout changes: Windows caches
     // the HID report map per device instance, and a stale map makes it parse
     // the new report with the old byte layout.
-    hid->pnp(0x01, 0xFFFF, 0x0103, 0x0001);
+    hid->pnp(0x01, 0xFFFF, 0x0104, 0x0001);
     hid->hidInfo(0x00, 0x02);
     hid->reportMap(fa401_ptp::descriptor, sizeof(fa401_ptp::descriptor));
-    input = hid->inputReport(1);
-    input->setCallbacks(this);
-    uint8_t neutral[5] = {};
-    input->setValue(neutral, sizeof(neutral));
-    touch = hid->inputReport(4);
+    // Exact USB-PTP-equivalent BLE HOGP layout: Input 5 (49B, 5 contacts),
+    // Feature 7 (Caps 2B), Feature 8 (PTPHQA 256B), Feature 4 (Input Mode 1B),
+    // Feature 6 (Function Switch 1B).
+    input = nullptr;
+    keys = nullptr;
+    debugTouch = nullptr;
+    captureLease = nullptr;
+    touch = hid->inputReport(5);
     touch->setCallbacks(this);
-    uint8_t idle[fa401_ptp::size]{};
-    touch->setValue(idle,sizeof(idle));
-    keys = hid->inputReport(6);
-    keys->setCallbacks(this);
-    uint8_t keyUp[8]{};
-    keys->setValue(keyUp, sizeof(keyUp));
-    debugTouch = hid->inputReport(7);
-    debugTouch->setCallbacks(this);
-    debugTouch->setValue(idle, sizeof(idle));
-    captureLease = hid->featureReport(9);
-    captureLease->setCallbacks(this);
-    uint8_t cap=5, initialMode=0;
-    hid->featureReport(2)->setValue(&cap,1);
-    mode = hid->featureReport(3);
-    mode->setValue(&initialMode,1);
+    uint8_t idle[fa401_ptp::blePtpReportSize]{};
+    touch->setValue(idle, sizeof(idle));
+    const uint8_t capsVal[2] = {5, 0};  // Contact Count Max = 5, Pad Type = 0 (ClickPad)
+    caps = hid->featureReport(7);
+    caps->setValue(capsVal, sizeof(capsVal));
+    caps->setCallbacks(this);
+    uint8_t initialMode = 0;
+    mode = hid->featureReport(4);
+    mode->setValue(&initialMode, 1);
     mode->setCallbacks(this);
-    selective=hid->featureReport(5);
+    selective = hid->featureReport(6);
     selective->setCallbacks(this);
-    uint8_t both=3;
-    selective->setValue(&both,1);
+    uint8_t both = 3;
+    selective->setValue(&both, 1);
     // PTPHQA certification blob from imbushuo/mac-precision-touchpad (Hid.h).
     // Windows validates this during PTP enumeration; an all-zero blob may be
     // treated as "no certification" and the touchpad is ignored.
@@ -119,7 +116,9 @@ public:
       0x1f,0xfb,0xda,0xaf,0xa2,0xa8,0x6a,0x89,0xd6,0xbf,0xf2,0xd3,0x32,0x2a,0x9a,0xe4,
       0xcf,0x17,0xb7,0xb8,0xf4,0xe1,0x33,0x08,0x24,0x8b,0xc4,0x43,0xa5,0xe5,0x24,0xc2
     };
-    hid->featureReport(8)->setValue(ptpHqa, sizeof(ptpHqa));
+    cert = hid->featureReport(8);
+    cert->setValue(ptpHqa, sizeof(ptpHqa));
+    cert->setCallbacks(this);
     if (settings.begin("fa401-input",false)) {
       uint8_t saved=settings.getUChar("gain",100);
       if (validGain(saved)) pointerGain.store(saved);
@@ -265,9 +264,8 @@ public:
   void frame(const uint8_t *data, size_t length) {
     if (!active) return;
     if (!fa401_ptp::decode(data,length,scan)) return;
-    // PTP Scan Time is defined in 100 µs units. The panel's own timestamp does
-    // not match that unit, which makes Windows treat reports as duplicates.
-    scan.time = uint16_t(millis() * 10);
+    // PTP Scan Time is defined in 100 µs units.
+    scan.time = uint16_t(micros() / 100);
     ++validScans;
     unsigned n=0;
     for (unsigned i=0; i<scan.count; ++i) n+=(scan.contacts[i][0]&3)==3;
@@ -292,9 +290,6 @@ public:
         }
         if (!(enabled&1)) scan.count=0;
         if (!(enabled&2)) scan.buttons=0;
-        secondaryRelease=enabled==3 && anchor.filter(scan,millis());
-        if (enabled!=3) anchor={};
-        if (secondaryRelease) { scan.buttons |= 2; ++rightClicks; }
         firstContact=0;
         packetPending=true;
         pumpTouch();
@@ -355,37 +350,38 @@ public:
     return encrypted.load() && operatingTouch!=(touchSubscribed.load() && hostMode()==3);
   }
 
-  // Keep partly sent scans intact until both fragments have left. A right click
-  // releases even when the stationary panel produces no further IRQ.
+  // Send a single 49-byte 5-contact PTP report matching the verified USB PTP layout.
   bool pumpTouch() {
     if (!precisionReady()) { packetPending=secondaryRelease=false; return true; }
     if (!packetPending) return true;
-    // One report per BLE connection interval. Notifying at the panel rate
-    // (170 Hz) queues reports faster than the 7.5 ms link drains them, which
-    // makes Windows receive stale samples and drop PTP cursor updates.
-    if (uint32_t(millis()-lastTouchSend) < 7) return true;
-    if (waitRelease && uint32_t(millis()-pressSentAt)<8) return false;
-    waitRelease=false;
-    uint8_t bytes[fa401_ptp::size];
-    scan.packet(firstContact,bytes);
-    auto *mbuf=ble_hs_mbuf_from_flat(bytes,sizeof(bytes));
+    // Pace continuous motion to ~1 report per 7.5 ms BLE connection interval,
+    // but always deliver lifts (count==0 or any tip-off) and button changes immediately.
+    bool urgent = (scan.count == 0) || (scan.buttons != lastTouchButtons);
+    for (unsigned i = 0; !urgent && i < scan.count; ++i) {
+      if (!(scan.contacts[i][0] & 2)) urgent = true;
+    }
+    if (!urgent && uint32_t(millis()-lastTouchSend) < 7) return true;
+    uint8_t report[fa401_ptp::blePtpReportSize]{};
+    for (unsigned i = 0; i < 5 && i < scan.count; ++i) {
+      const uint8_t *source = scan.contacts[i];
+      uint8_t *slot = report + i * 9;
+      slot[0] = source[0] & 0x03;              // confidence, tip
+      slot[1] = uint8_t((source[0] >> 4) + 1); // 32-bit Contact ID, little endian
+      slot[5] = source[1];
+      slot[6] = source[2];
+      slot[7] = source[3];
+      slot[8] = source[4];
+    }
+    report[45] = uint8_t(scan.time);
+    report[46] = uint8_t(scan.time >> 8);
+    report[47] = scan.count;
+    report[48] = uint8_t(scan.buttons & 1);
+    auto *mbuf=ble_hs_mbuf_from_flat(report,sizeof(report));
     if (!mbuf || ble_gatts_notify_custom(connection.load(),touch->getHandle(),mbuf)) return false;
-    static unsigned sent=0;
-    if (sent<3) { Serial.printf("touch-send len=%u count=%u\n", unsigned(sizeof(bytes)), scan.count); ++sent; }
     lastTouchSend=millis();
+    lastTouchButtons=scan.buttons;
     ++ptpPackets;
     ++queued;
-    firstContact+=fa401_ptp::slots;
-    if (firstContact<scan.count) return false;
-    if (secondaryRelease) {
-      scan.buttons &= ~2u;
-      ++scan.time;
-      pressSentAt=millis();
-      waitRelease=true;
-      firstContact=0;
-      secondaryRelease=false;
-      return false;
-    }
     packetPending=false;
     if (retiringTouch) { scan={}; retiringTouch=false; }
     return true;
@@ -433,22 +429,25 @@ private:
     keySentAt=millis();
   }
   std::atomic<uint32_t> validScans{0}, seenCounts{0}, rightClicks{0}, ptpPackets{0};
+  std::atomic<uint32_t> capsReads{0}, certReads{0};
   std::atomic<bool> usbPtpReady{false};
   std::atomic<uint8_t> usbPtpMode{0};
   void onRead(BLECharacteristic *which, ble_gap_conn_desc *) override {
     if (which==captureLease) { publishGain(); traceUntil.store(millis()+6000u); return; }
+    if (which==caps) { ++capsReads; return; }
+    if (which==cert) { ++certReads; return; }
     if (which!=ota.diagnostic) return;
     char buf[240];
-    snprintf(buf,sizeof(buf),"mode=%u sub=%u select=%u scans=%lu packets=%lu fingers_mask=%lu right=%lu interval_us=%lu handles=%u/%u feature=%08lx mouse_sub=%u key_sub=%u hid_sent=%lu shortcuts=%lu gain=%u usb=%u/%u",
+    snprintf(buf,sizeof(buf),"mode=%u sub=%u select=%u scans=%lu pkts=%lu mask=%lu itvl=%lu f=%08lx msub=%u ksub=%u sent=%lu usb=%u/%u caps_r=%lu cert_r=%lu",
       (unsigned)hostMode(),(unsigned)touchSubscribed.load(),(unsigned)surfaceButtons.load(),
       (unsigned long)validScans.load(),(unsigned long)ptpPackets.load(),(unsigned long)seenCounts.load(),
-      (unsigned long)rightClicks.load(),(unsigned long)connectionIntervalUs(),(unsigned)touch->getHandle(),(unsigned)mode->getHandle(),
-      (unsigned long)lastModeWrite.load(),(unsigned)subscribed.load(),(unsigned)keysSubscribed.load(),
-      (unsigned long)queued.load(),(unsigned long)shortcutCount.load(),(unsigned)pointerGain.load(),
-      (unsigned)usbPtpReady.load(),(unsigned)usbPtpMode.load());
+      (unsigned long)connectionIntervalUs(),(unsigned long)lastModeWrite.load(),
+      (unsigned)subscribed.load(),(unsigned)keysSubscribed.load(),(unsigned long)queued.load(),
+      (unsigned)usbPtpReady.load(),(unsigned)usbPtpMode.load(),
+      (unsigned long)capsReads.load(),(unsigned long)certReads.load());
     which->setValue(buf);
   }
-  BLECharacteristic *touch=nullptr, *mode=nullptr, *selective=nullptr;
+  BLECharacteristic *touch=nullptr, *mode=nullptr, *selective=nullptr, *caps=nullptr, *cert=nullptr;
   std::atomic<bool> touchSubscribed{false}, announcedMap{false};
   // A CCCD subscription alone does not enable Windows PTP cursor processing.
   // Keep local gesture translation until the host explicitly selects PTP.
@@ -466,24 +465,23 @@ private:
   bool packetPending=false, secondaryRelease=false, retiringTouch=false;
   bool operatingTouch=false, waitForLift=false;
   uint32_t lastTouchSend=0;
+  uint8_t lastTouchButtons=0;
   bool waitRelease=false;
   uint32_t pressSentAt=0;
   void onWrite(BLECharacteristic *which, ble_gap_conn_desc *desc) override {
+    const size_t n=which->getLength();
+    const uint8_t *p=which->getData();
+    if (which==mode) lastModeWrite.store((uint32_t(desc->sec_state.encrypted)<<24)|(uint32_t(n)<<16)|(n?p[0]<<8:0)|(n>1?p[1]:0));
     Serial.printf("gatt-write n=%u enc=%u mode_char=%u\n",
-                  (unsigned)which->getLength(), (unsigned)desc->sec_state.encrypted,
+                  (unsigned)n, (unsigned)desc->sec_state.encrypted,
                   (unsigned)(which==mode));
     if (which==captureLease) {
-      const size_t len=which->getLength();
-      const uint8_t *data=which->getData();
-      if (desc->sec_state.encrypted && (len==1 || (len==2 && data[0]==9))) setGain(data[len-1]);
+      if (desc->sec_state.encrypted && (n==1 || (n==2 && p[0]==9))) setGain(p[n-1]);
       publishGain();
       return;
     }
     if (!desc->sec_state.encrypted || (which!=mode && which!=selective)) return;
-    const size_t n=which->getLength();
-    const uint8_t *p=which->getData();
-    if (which==mode) lastModeWrite.store((uint32_t(n)<<16)|(n?p[0]<<8:0)|(n>1?p[1]:0));
-    const uint8_t id=which==mode?3:5;
+    const uint8_t id=which==mode?4:6;
     if (n!=1 && !(n==2 && p[0]==id)) return;
     const uint8_t v=p[n-1];
     if (which==selective) {

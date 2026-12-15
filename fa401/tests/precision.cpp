@@ -38,7 +38,7 @@ static void descriptorLayout() {
       case 0xb4:assert(!stack.empty());g=stack.back();stack.pop_back();break;
       case 0xa0:
         if (depth==0) ++collections;
-        if (g.id==4 && g.page==13 && usage==0x22) ++fingers;
+        if (g.id==5 && g.page==13 && usage==0x22) ++fingers;
         ++depth;break;
       case 0xc0:assert(depth>0);--depth;break;
       case 0x80:bits[0][g.id]+=g.width*g.count;break;
@@ -46,9 +46,9 @@ static void descriptorLayout() {
       case 0xb0:bits[2][g.id]+=g.width*g.count;break;
     }
   }
-  assert(depth==0 && stack.empty() && fingers==slots && collections==5);
-  assert(bits[0][1]==40 && bits[0][4]==size*8 && bits[0][6]==64 && bits[0][7]==size*8);
-  assert(bits[2][2]==8 && bits[2][3]==8 && bits[2][5]==8 && bits[2][8]==2048 && bits[2][9]==8);
+  assert(depth==0 && stack.empty() && fingers==5 && collections==2);
+  assert(bits[0][5]==blePtpReportSize*8);
+  assert(bits[2][4]==8 && bits[2][6]==8 && bits[2][7]==16 && bits[2][8]==2048);
 }
 int main() {
   descriptorLayout();
