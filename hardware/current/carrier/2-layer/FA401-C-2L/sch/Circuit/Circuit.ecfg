@@ -1,0 +1,4 @@
+{"type":"DOCHEAD"}||{"docType":"SCH","client":"353721d2bb910a17","uuid":"d766d22c5d230c1f","updateTime":1796460376634,"version":"1796460376634","editVersion":"4.1.100","user":{}}|
+{"type":"META","ticket":1,"id":"META"}||{"title":"Circuit","source":"","board":"deff72001feb69a3","zIndex":null}|
+{"type":"RULE","ticket":1072,"id":"[\"RULE\",\"TRACK\",\"copperThickness1oz\"]"}||{"ruleState":"DEFAULT","ruleContext":{"unit":"mm","track":{"isOpen":true,"content":[{"layerId":1,"stroDef":0.254,"stroMax":2.54,"stroMin":0.127}]}}}|
+{"type":"RULE","ticket":1073,"id":"[\"RULE\",\"TRACK\",\"copperThickness2oz\"]"}||{"ruleState":"NORMAL","ruleContext":{"unit":"mm","track":{"isOpen":true,"content":[{"layerId":1,"stroDef":0.254,"stroMax":2.54,"stroMin":0.203}]}}}

@@ -1,0 +1,47 @@
+﻿Reference,Value,Origin U (mm),Origin V (mm),Side,Assembly
+U1,ESP32-S3 SuperMini FH4R2,20,20,component,castellations only; no headers
+J1,FA401 flying leads,32.7,32.0,component,integral wire pads
+J2,Protected 1S battery leads,2.1,5.8,component,integral wire pads
+SW1,OS102011MA1QN1,34,2.65,component,fit
+Q1,AO3401A,29.3,7.9,component,fit
+Q2,AO3401A,34.8,7.9,component,fit
+R1,100k 0805,43.2,6.6,component,fit
+C1,100n X7R 0805,34.35,28.7,component,fit
+C2,1u X7R 0805,37.65,28.7,component,fit
+J3,USB4105-GF-A,15,2.75,component,fit
+J4,USB data flywire pads,40.2,9.1,component,integral wire pads
+J5,Touchpad shield flywire pad,23.4,32,component,integral wire pads
+R20,DNP 0R 0603,20.55,32,component,DNP (default open)
+R21,220k 0.1% 0603,38.2,12.1,component,fit
+R22,100k 0.1% 0603,40.0,12.1,component,fit
+C11,100n 16V X7R 0603,41.8,12.1,component,fit
+U3,TS3USB30EDGSR,24.5,4.7,component,fit
+U2,TPS259470ARPWR,51.0,8,component,fit
+Q3,AO3400A,4.5,22.4,component,fit
+R2,5.1k 1% 0603,8.4,5.5,component,fit
+R3,5.1k 1% 0603,21.1,1.8,component,fit
+R4,26.1k 1% 0603,47.4,5.0,component,fit
+R5,10k 1% 0603,46.65,6.9,component,fit
+R6,39.2k 1% 0603,47.4,8.2,component,fit
+R7,10k 1% 0603,48.45,11.5,component,fit
+R8,6.65k 1% 0603,54.45,5.75,component,fit
+R9,47k 1% 0603,4.8,25.0,component,fit
+R11,47k 1% 0603,26.9,6.9,component,fit
+R12,4.7k 1% 0603,5.3,4.1,component,fit
+C3,1u 50V X7R 0805,51.0,3.45,component,fit
+C4,4.7u 10V X7R 0805,54.1,12.5,component,fit
+C5,2.2n 25V X7R 0603,55.6,9.3,component,fit
+C6,100n 16V X7R 0603,27.2,2.5,component,fit
+U4,TPS3710DDCR,5.0,28.7,component,fit
+C7,100n 16V X7R 0603,2.2,27.5,component,fit
+R13,105k 0.1% 0603,5.7,32.2,component,fit
+R14,10k 0.1% 0603,2.5,32.2,component,fit
+U5,BQ24074RGTR,51.9,23.0,component,fit
+R15,8.87k 0.1% 0603,49.3,18.2,component,fit
+R16,7.50k 1% 0603,56.5,23.0,component,fit
+R17,68.1k 1% 0603,52.4,18.2,component,fit
+R18,47k 1% 0603,48.4,27.8,component,fit
+R19,47k 1% 0603,52.0,27.8,component,fit
+C8,4.7u 10V X7R 0805,55.5,19.0,component,fit
+C9,22u 10V X7R 0805,48.8,22.5,component,fit
+C10,22u 10V X7R 0805,55.2,25.1,component,fit

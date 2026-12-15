@@ -1,0 +1,82 @@
+{
+  "name": "FA401-C-2L",
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "deff72001feb69a3": {
+        "uuid": "deff72001feb69a3",
+        "title": "FA401-C-2L",
+        "zIndex": 1
+      }
+    },
+    "schematics": {
+      "d766d22c5d230c1f": {
+        "uuid": "d766d22c5d230c1f",
+        "name": "Circuit",
+        "board": "deff72001feb69a3",
+        "source": "",
+        "version": "1796460376634",
+        "updateTime": 1796460376634
+      }
+    },
+    "sheets": {
+      "d6ce8406591ce4cb": {
+        "uuid": "d6ce8406591ce4cb",
+        "title": "01-USB",
+        "schematic_uuid": "d766d22c5d230c1f",
+        "zIndex": 1,
+        "source": "",
+        "version": "1"
+      },
+      "d415e985a875e6dc": {
+        "uuid": "d415e985a875e6dc",
+        "title": "02-Input-protection",
+        "schematic_uuid": "d766d22c5d230c1f",
+        "zIndex": 2,
+        "source": "",
+        "version": "1"
+      },
+      "d1ddbda37cc195af": {
+        "uuid": "d1ddbda37cc195af",
+        "title": "03-Battery",
+        "schematic_uuid": "d766d22c5d230c1f",
+        "zIndex": 3,
+        "source": "",
+        "version": "1"
+      },
+      "d83288847c1c4792": {
+        "uuid": "d83288847c1c4792",
+        "title": "04-SuperMini",
+        "schematic_uuid": "d766d22c5d230c1f",
+        "zIndex": 4,
+        "source": "",
+        "version": "1"
+      }
+    },
+    "pcbs": {
+      "d8b9fa617ed72941": {
+        "uuid": "d8b9fa617ed72941",
+        "title": "FA401-C-2L",
+        "board": "deff72001feb69a3",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796485358799",
+        "updateTime": 1796485358799
+      }
+    },
+    "panels": {},
+    "blockSymbols": {},
+    "owner": {},
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {
+    "defaultSheet": "d6ce8406591ce4cb",
+    "settings": {}
+  },
+  "default_sheet": "d6ce8406591ce4cb",
+  "ticket": 1,
+  "g_ticket": 1,
+  "boards": [],
+  "archive": false
+}
