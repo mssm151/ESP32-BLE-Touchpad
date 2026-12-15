@@ -22,8 +22,10 @@
 #endif
 #ifdef FA401_C_BATTERY
 #include "fa401_battery.h"
-#ifndef TOUCHPAD_BATTERY_CAL_PERCENT
-#define TOUCHPAD_BATTERY_CAL_PERCENT 100
+// Measured on FA401-C-2L-EDGE: real VBAT = 4150 mV, ADC GPIO1 = 1262 mV
+// (uncalibrated 4040 mV -> scale factor 4150 / 4040 = 1.027 -> 1027 permille).
+#ifndef TOUCHPAD_BATTERY_CAL_PERMILLE
+#define TOUCHPAD_BATTERY_CAL_PERMILLE 1027
 #endif
 #endif
 #ifdef FA401_IRQ_BENCH
@@ -160,10 +162,11 @@ public:
   void poll(bool sendPending = true) {
 #ifdef FA401_C_BATTERY
     const uint32_t now = millis();
-    if (digitalRead(6)) {
-      usbWasPresent = true;
-      lastBatterySample = now;
-    } else if (now-lastBatterySample >= (usbWasPresent ? 500u : 30000u)) {
+    const bool usbNow = digitalRead(6);
+    if (usbNow != usbWasPresent) {
+      usbWasPresent = usbNow;
+      lastBatterySample = now - 29500u;  // Re-sample 0.5 s after USB plug/unplug.
+    } else if (now - lastBatterySample >= 30000u) {
       sampleBattery();
     }
 #endif
@@ -431,13 +434,13 @@ private:
     if (which==cert) { ++certReads; return; }
     if (which!=ota.diagnostic) return;
     char buf[240];
-    snprintf(buf,sizeof(buf),"mode=%u sub=%u select=%u scans=%lu pkts=%lu mask=%lu itvl=%lu f=%08lx msub=%u ksub=%u sent=%lu usb=%u/%u caps_r=%lu cert_r=%lu",
+    snprintf(buf,sizeof(buf),"mode=%u sub=%u select=%u scans=%lu pkts=%lu mask=%lu itvl=%lu msub=%u ksub=%u usb=%u/%u bat=%d/%d/%d uok=%u",
       (unsigned)hostMode(),(unsigned)touchSubscribed.load(),(unsigned)surfaceButtons.load(),
       (unsigned long)validScans.load(),(unsigned long)ptpPackets.load(),(unsigned long)seenCounts.load(),
-      (unsigned long)connectionIntervalUs(),(unsigned long)lastModeWrite.load(),
-      (unsigned)subscribed.load(),(unsigned)keysSubscribed.load(),(unsigned long)queued.load(),
+      (unsigned long)connectionIntervalUs(),
+      (unsigned)subscribed.load(),(unsigned)keysSubscribed.load(),
       (unsigned)usbPtpReady.load(),(unsigned)usbPtpMode.load(),
-      (unsigned long)capsReads.load(),(unsigned long)certReads.load());
+      lastBatMv.load(),lastAdcMv.load(),lastBatPct.load(),(unsigned)digitalRead(6));
     which->setValue(buf);
   }
   BLECharacteristic *touch=nullptr, *mode=nullptr, *selective=nullptr, *caps=nullptr, *cert=nullptr;
@@ -497,22 +500,29 @@ private:
   bool usbWasPresent = false;
   uint32_t lastBatterySample = 0;
   int batteryPercent = -1;
+  int filteredBatMv = 0;
+  std::atomic<int> lastAdcMv{0}, lastBatMv{0}, lastBatPct{-1};
 
   void sampleBattery() {
     lastBatterySample = millis();
     usbWasPresent = digitalRead(6);
-    if (usbWasPresent) return;
     uint32_t sum = 0;
     for (unsigned i = 0; i < 12; ++i) sum += analogReadMilliVolts(1);
-    if (digitalRead(6)) {
-      usbWasPresent = true;
+    const int adcMv = int((sum + 6u) / 12u);
+    const int rawMv = int((uint64_t(sum) * 32u * TOUCHPAD_BATTERY_CAL_PERMILLE + 60000u) / 120000u);
+    if (rawMv < 2850 || rawMv > 4350) {
+      lastAdcMv.store(adcMv);
+      lastBatMv.store(rawMv);
       return;
     }
-    const int mv = (sum*32u*TOUCHPAD_BATTERY_CAL_PERCENT + 6000u)/12000u;
-    const int level = fa401BatteryPercent(mv);
+    filteredBatMv = filteredBatMv ? (filteredBatMv * 3 + rawMv + 2) / 4 : rawMv;
+    const int level = fa401BatteryPercent(filteredBatMv);
+    lastAdcMv.store(adcMv);
+    lastBatMv.store(filteredBatMv);
+    lastBatPct.store(level);
     if (level >= 0 && level != batteryPercent) hid->setBatteryLevel(level);
     batteryPercent = level;
-    Serial.printf("battery: %d mV, level=%d\n", mv, level);
+    Serial.printf("battery: adc=%d mV, raw=%d mV, bat=%d mV, level=%d\n", adcMv, rawMv, filteredBatMv, level);
   }
 #endif
 #ifdef FA401_IRQ_BENCH
