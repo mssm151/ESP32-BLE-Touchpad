@@ -20,12 +20,12 @@
 | --- | --- |
 | `fa401/` | FA401 固件、Windows 工具（调试工作台、OTA、按键辅助）、测试与构建脚本 |
 | `docs/fa401/PROTOCOL.md` | 帧格式与协议：面板 I²C 帧、PTP HID 报告、串口与录制格式 |
-| `hardware/current/` | 当前硬件基线：FA401-C-2L 双层基础载板工程源文件、装配资料、BOM 与电源文档（仅供参考，不建议使用） |
+| `hardware/current/` | 当前硬件基线：FA401-C-2L 双层基础载板工程源文件、装配资料、BOM 与电源文档（仅供参考，不建议使用）；最新外壳 R3 的可编辑源码与四件 STL |
 | `hardware/enclosure/`、`hardware/wiring/` | 上游 TM2334 外壳与 S3 接线资料 |
 | `s3/`、`src/`、`lib/` 等 | 上游 PlatformIO 工程与历史诊断固件 |
 | `README.upstream.md`、`README.upstream.zh-CN.md` | 上游原始说明（中文） |
 
-Gerber、固件 `.bin`、开发工具包、STL、图片等二进制交付物不提交到 git，随 Releases 发布或按文档从源码生成。
+Gerber、固件 `.bin`、开发工具包、其他打包交付物与图片不提交到 git，随 Releases 发布或按文档从源码生成；最新外壳 R3 的可编辑源码与四件 STL 已包含在仓库中。
 
 ## 快速开始
 
@@ -46,6 +46,7 @@ cd fa401
 - [FA401 开发工程说明](fa401/README.md)
 - [硬件总览](hardware/README.zh-CN.md)
 - [FA401-C-2L 载板说明与实板问题记录](hardware/current/carrier/2-layer/FA401-C-2L/README.md)
+- [FA401-C-2L 外壳 R3（可编辑源码与 STL）](hardware/current/carrier/2-layer/FA401-C-2L-OEM-SLA-r3/README.md)
 - [制板与安装说明](hardware/current/carrier/2-layer/制板与安装说明.txt)
 - [充电与 USB 取电](hardware/current/carrier/Charging.zh-CN.md)
 - [上游原始说明（中文）](README.upstream.zh-CN.md)
@@ -56,4 +57,4 @@ cd fa401
 
 ## English summary
 
-This is a fork of [gaowanliang/ESP32-BLE-Touchpad](https://github.com/gaowanliang/ESP32-BLE-Touchpad) that adapts the ASUS FA401WV 127 × 78 mm glass touchpad (Synaptics-compatible panel over I²C) to an ESP32-S3 SuperMini. It exposes a native Windows Precision Touchpad over both Bluetooth HOGP and USB (no kernel driver, Secure Boot stays on), provides a small Windows helper for the "hold one finger, tap another" right-click, and includes the FA401-C-2L two-layer base carrier design sources for reference. **Warning: the PCB design is not recommended for use** due to recorded hardware design defects; see the [FA401-C-2L defect record](hardware/current/carrier/2-layer/FA401-C-2L/README.md) (Chinese). See [fa401/README.md](fa401/README.md) and [docs/fa401/PROTOCOL.md](docs/fa401/PROTOCOL.md) (Chinese) for build instructions and frame/protocol definitions.
+This is a fork of [gaowanliang/ESP32-BLE-Touchpad](https://github.com/gaowanliang/ESP32-BLE-Touchpad) that adapts the ASUS FA401WV 127 × 78 mm glass touchpad (Synaptics-compatible panel over I²C) to an ESP32-S3 SuperMini. It exposes a native Windows Precision Touchpad over both Bluetooth HOGP and USB (no kernel driver, Secure Boot stays on), provides a small Windows helper for the "hold one finger, tap another" right-click, and includes the FA401-C-2L two-layer base carrier design sources plus the latest R3 printable enclosure (editable parametric sources and four STLs) for reference. **Warning: the PCB design is not recommended for use** due to recorded hardware design defects; see the [FA401-C-2L defect record](hardware/current/carrier/2-layer/FA401-C-2L/README.md) (Chinese). See [fa401/README.md](fa401/README.md) and [docs/fa401/PROTOCOL.md](docs/fa401/PROTOCOL.md) (Chinese) for build instructions and frame/protocol definitions.
