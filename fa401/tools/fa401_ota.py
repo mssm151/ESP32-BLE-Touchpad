@@ -12,6 +12,9 @@ import time
 from uuid import UUID
 
 
+DEFAULT_KEY_FILE = Path(__file__).resolve().parent.parent / ".credentials" / "fa401-ota.json"
+
+
 def uuid(number, generation=0):
     return UUID(f"3fac{generation}00{number}-ae7e-4c66-8f23-1d084a015401")
 
@@ -33,6 +36,7 @@ def provision(port, path):
                     credentials = {"address": address.upper(), "key": key}
                     if path.exists() and json.loads(path.read_text()) != credentials:
                         raise ValueError("Key file belongs to another board or provisioning; use a new file")
+                    path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(credentials) + "\n", encoding="ascii")
                     print(f"{credentials['address']} running {slot}; credentials saved in {path}")
                     return
@@ -207,7 +211,8 @@ async def wireless(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--key-file", required=True, type=Path)
+    parser.add_argument("--key-file", type=Path, default=DEFAULT_KEY_FILE,
+                        help=f"OTA credentials (default: {DEFAULT_KEY_FILE})")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("key").add_argument("port")
     commands.add_parser("status")

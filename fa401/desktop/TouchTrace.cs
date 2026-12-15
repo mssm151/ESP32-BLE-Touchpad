@@ -71,7 +71,7 @@ namespace Fa401 {
                 bool valid=true;
                 for (int i=0;i<20;++i)
                     valid &= byte.TryParse(fields[4].Substring(i*2,2),NumberStyles.AllowHexSpecifier,CultureInfo.InvariantCulture,out packet[i]);
-                if (!valid || (packet[0]!=4 && packet[0]!=7) || packet[18]>5) { pending=null; continue; }
+                if (!valid || (packet[0]!=4 && packet[0]!=10) || packet[18]>5) { pending=null; continue; }
                 int scan=packet[16]+256*packet[17];
                 int count=packet[18];
                 if (count!=0 || pending==null || pending.ScanTime!=scan) {

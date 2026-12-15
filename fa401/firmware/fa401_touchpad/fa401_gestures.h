@@ -63,7 +63,8 @@ public:
         } else if (sameContacts && current.count == 2 && !leftDown) {
             // Position sums are twice the centroid. A slot reorder has no effect.
             out.horizontalWheel = scrollSteps(current.x - previous.x, scrollRemainderX);
-            out.wheel = scrollSteps(previous.y - current.y, scrollRemainderY);
+            // Flip the y sign to match the host's expected scroll direction.
+            out.wheel = scrollSteps(current.y - previous.y, scrollRemainderY);
         }
         previous = current;
         lastFrameMs = nowMs;
@@ -150,20 +151,18 @@ private:
     }
 
     static int16_t pointerSteps(int raw, int &tracked) {
-        // Leave one sensor count of slack. Resting jitter stays inside it;
-        // successive fine movements push the tracked position along.
-        const int distance = raw - tracked;
-        if (distance >= -1 && distance <= 1) return 0;
-        const int next = raw + (distance > 0 ? -1 : 1);
-        // Scale the endpoints so a half count carries across frame boundaries.
-        // The largest possible scaled coordinate (4010 * 5 / 2) fits in int16_t.
-        const int delta = (next * 5) / 2 - (tracked * 5) / 2;
-        tracked = next;
+        // Output every sensor count. A previous ±1 dead zone swallowed slow
+        // motion entirely: the pointer only moved once a frame jumped two counts.
+        // Half-counts carry across frames so fine motion stays smooth.
+        const int delta = (raw * 5) / 2 - (tracked * 5) / 2;
+        tracked = raw;
         return int16_t(delta);
     }
 
     static int8_t scrollSteps(int delta, int &remainder) {
-        constexpr int unitsPerStep = 96;
+        // delta is the change of the two-contact coordinate sum, i.e. twice the
+        // centroid travel. 192 sum-units therefore equal 96 units of centroid.
+        constexpr int unitsPerStep = 192;
         const int total = remainder + delta;
         const int whole = total / unitsPerStep;
         remainder = total % unitsPerStep;

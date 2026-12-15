@@ -14,7 +14,7 @@ def analyze(path):
     with path.open(encoding="utf-8", newline="") as stream:
         for row in csv.DictReader(stream):
             raw = bytes.fromhex(row["report_hex"])
-            if len(raw) != 20 or raw[0] not in (4, 7):
+            if len(raw) != 20 or raw[0] not in (4, 10):
                 raise ValueError("Expected a 20-byte FA401 HID contact report")
             now = float(row["host_ms"])
             count, right = raw[18], bool(raw[19] & 2)

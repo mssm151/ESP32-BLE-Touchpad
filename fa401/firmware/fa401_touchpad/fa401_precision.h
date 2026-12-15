@@ -12,8 +12,11 @@ struct Scan {
   uint8_t count = 0, buttons = 0;
   void packet(unsigned first, uint8_t (&out)[size]) const {
     memset(out, 0, size);
-    for (unsigned i = 0; i < slots && first+i < count; ++i)
-      memcpy(out+i*5, contacts[first+i], 5);
+    for (unsigned i = 0; i < slots && first+i < count; ++i) {
+      // Five bytes per contact: panel flags+Contact ID byte, X, Y.
+      const uint8_t *p = contacts[first+i];
+      memcpy(out+i*5, p, 5);
+    }
     out[15] = uint8_t(time);
     out[16] = uint8_t(time >> 8);
     out[17] = first ? 0 : count;
@@ -49,7 +52,9 @@ class AnchorTap {
   uint32_t restedAt=0, secondAt=0;
   static bool near(const uint8_t *a, const uint8_t *b) {
     const int dx=int(word(a+1))-int(word(b+1)), dy=int(word(a+3))-int(word(b+3));
-    return dx*dx+dy*dy <= 24*24;
+    // One panel unit is about 33 µm (4010 units over 13.38 cm). Keep this in
+    // step with the USB helper: 110 units ≈ 3.7 mm of anchor jitter.
+    return dx*dx+dy*dy <= 110*110;
   }
   static bool same(const uint8_t *a, const uint8_t *b) { return (a[0]>>4)==(b[0]>>4); }
   static void hide(Scan &s, unsigned index) {
@@ -79,7 +84,7 @@ public:
     if (disarmed) return false;
     if (pending) {
       const bool stillAnchor=a<5 && (s.contacts[a][0]&2) && near(anchor,s.contacts[a]);
-      const bool valid=stillAnchor && now-secondAt<=230 &&
+      const bool valid=stillAnchor && now-secondAt<=500 &&
                        (b==5 || near(second,s.contacts[b])) && (other==5 || other==b);
       if (!valid) {
         if (b<5 && !(s.contacts[b][0]&2)) hide(s,b);
@@ -102,7 +107,7 @@ public:
       }
       return false;
     }
-    if (tracking && now-restedAt>=250 && a<5 && (s.contacts[a][0]&2) &&
+    if (tracking && now-restedAt>=180 && a<5 && (s.contacts[a][0]&2) &&
         near(anchor,s.contacts[a]) && other<5) {
       memcpy(second,s.contacts[other],5);
       pending=true;

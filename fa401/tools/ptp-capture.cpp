@@ -93,7 +93,7 @@ static LRESULT CALLBACK receive(HWND window,UINT message,WPARAM w,LPARAM l) {
             double ms=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
             for (DWORD i=0;i<hid.dwCount;++i) {
                 const BYTE *p=hid.bRawData+i*hid.dwSizeHid;
-                if (hid.dwSizeHid<20 || (p[0]!=4 && p[0]!=7) || p[18]>5) { ++errors; continue; }
+                if (hid.dwSizeHid<20 || (p[0]!=4 && p[0]!=10) || p[18]>5) { ++errors; continue; }
                 ++reports; starts+=p[18]!=0; maxContacts=std::max(maxContacts,unsigned(p[18]));
                 bool next=(p[19]&2)!=0; secondaryDown+=next && !right; right=next;
                 std::fprintf(record,"%.3f,%u,%u,%u,",ms,p[16]+256*p[17],p[18],p[19]);

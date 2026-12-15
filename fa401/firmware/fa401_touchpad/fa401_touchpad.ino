@@ -17,6 +17,14 @@
 Fa401BleMouse mouse;
 #endif
 
+#ifdef FA401_USB_PTP
+#include "fa401_usb_ptp.h"
+#include "fa401_precision.h"
+#include <tusb.h>
+Fa401UsbTouchpad usbTouchpad;
+uint8_t reportedUsbMode = 0xFF;
+#endif
+
 struct WriteBitCheck {
   int number = 0, expected = -1, beforeClock = -1, early = -1, late = -1;
   bool waitForOne = false;
@@ -28,15 +36,15 @@ constexpr gpio_num_t kInterrupt = GPIO_NUM_13;
 i2c_master_bus_handle_t bus = nullptr;
 #ifdef FA401_BLE_MOUSE
 i2c_master_dev_handle_t runtimeDevice = nullptr;
-// The 400 and 200 kHz settings failed byte-for-byte on this harness.
-constexpr unsigned kHardwareHz[] = {100000, 50000};
+// 400 kHz is tried first for the 240 Hz mode; 100/50 kHz remain fallbacks.
+constexpr unsigned kHardwareHz[] = {400000, 100000, 50000};
 constexpr unsigned kHardwareModes = sizeof(kHardwareHz) / sizeof(kHardwareHz[0]);
 unsigned hardwareIndex = 0;
 #ifdef FA401_IRQ_BENCH
 // Run the stock settings first. Change one timeout at a time, on an IRQ read.
 unsigned irqPolicy = 0, irqTraces = 0;
 bool nativeTrial = false;
-bool hostSelectsMode = true, traceFrames = false, precisionFast = true;
+bool hostSelectsMode = false, traceFrames = false, precisionFast = true;
 char nativeReader = 'M';
 bool nativePaced = false;
 unsigned nativeLowUs = 4, nativeAddressUs = 16;
@@ -566,6 +574,68 @@ const char *padTransfer(const uint8_t *payload, uint8_t *reply, size_t length, u
 
 bool watching = false;
 
+// USB transport for the virtual Precision Touchpad driver. The host link
+// sends 'u' to take over; 'U' returns the panel to the Bluetooth HID path.
+// Frames are self-delimiting so the console text on the same CDC port can be
+// ignored by the receiver.
+bool usbStream = false;
+uint32_t usbStreamPing = 0;
+
+uint8_t streamCrc8(const uint8_t *data, size_t length) {
+  uint8_t crc = 0;
+  for (size_t i = 0; i < length; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x80) ? uint8_t((crc << 1) ^ 0x07) : uint8_t(crc << 1);
+  }
+  return crc;
+}
+
+void sendUsbScan(const fa401_ptp::Scan &scan) {
+  // AA 55 | version | count | time(2) | buttons | reserved | 5 * 5 contacts | CRC8
+  if (Serial.availableForWrite() < 34) return;
+  uint8_t frame[34] = {0xAA, 0x55, 1, scan.count,
+                       uint8_t(scan.time), uint8_t(scan.time >> 8),
+                       scan.buttons, 0};
+  memcpy(frame + 8, scan.contacts, sizeof(scan.contacts));
+  frame[33] = streamCrc8(frame, 33);
+  Serial.write(frame, sizeof(frame));
+}
+
+#ifdef FA401_USB_PTP
+// 49-byte PTP input payload (no report ID): five 9-byte contacts, scan time,
+// contact count, button. Contact = flags, 32-bit ID, X, Y.
+void sendUsbPtp(const fa401_ptp::Scan &scan) {
+  if (usbTouchpad.inputMode() != 3) return;
+  uint8_t report[49] = {};
+  for (unsigned i = 0; i < FA401_PTP_MAX_CONTACTS; ++i) {
+    if (i >= scan.count) continue;
+    const uint8_t *source = scan.contacts[i];
+    uint8_t *slot = report + i * 9;
+    slot[0] = source[0] & 0x03;             // confidence, tip
+    // Panel IDs start at 0. Always offset by one so every active contact has
+    // a distinct non-zero 32-bit Contact ID; reusing i+1 for panel id 0 made
+    // contacts 0 and 1 share ID 1, which breaks Windows multi-finger gestures.
+    slot[1] = uint8_t((source[0] >> 4) + 1); // contact ID, little endian
+    slot[5] = source[1];
+    slot[6] = source[2];
+    slot[7] = source[3];
+    slot[8] = source[4];
+  }
+  report[45] = uint8_t(scan.time);
+  report[46] = uint8_t(scan.time >> 8);
+  report[47] = scan.count;
+  report[48] = uint8_t(scan.buttons & 1);
+  if (!usbTouchpad.send(report, sizeof(report))) {
+    static uint32_t lastFail = 0;
+    if (millis() - lastFail > 1000) {
+      lastFail = millis();
+      Serial.println("usb-ptp: send failed");
+    }
+  }
+}
+#endif
+
 #ifdef FA401_BLE_MOUSE
 // Check exactly as many data bytes as an IRQ read, using known descriptor
 // bytes. Reset/feature transactions continue to use the original timing.
@@ -709,9 +779,16 @@ void startTouchWatch() {
   delay(60);
 #ifdef FA401_BLE_MOUSE
 #ifdef FA401_IRQ_BENCH
-  if (!nativeTrial && !(hostSelectsMode && precisionFast))
-#endif
+  if (!nativeTrial && !(hostSelectsMode && precisionFast)) {
+    // PTP path: the panel stretches the hardware I2C clock to ~17 us/bit,
+    // so 52-byte reads fall to ~80 Hz. Software fast timing reaches ~170 Hz.
+    hardwareIndex = kHardwareModes;
+    readProfile = 0;
     selectReadTiming();
+  }
+#else
+  selectReadTiming();
+#endif
 #endif
   if (!padWrite("set-mode", setMode, sizeof(setMode))) return;
   delay(10);
@@ -920,7 +997,34 @@ void touchFrame() {
   }
   malformedStreak = 0;
   inputFaultStreak = 0;
-  mouse.frame(frame, length);
+#ifdef FA401_USB_PTP
+  // On ESP32-S3 OTG without VBUS sensing, unplugging the cable triggers USB
+  // suspend rather than unmount, so tud_mounted() stays true until reboot.
+  // usbTouchpad.ready() checks tud_ready() (mounted && !suspended) && mode == 3.
+  static bool wasUsbPtp = false;
+  const bool useUsbPtp = usbTouchpad.ready();
+  if (useUsbPtp != wasUsbPtp) {
+    wasUsbPtp = useUsbPtp;
+    mouse.reset();
+  }
+  if (useUsbPtp) {
+    fa401_ptp::Scan scan;
+    if (fa401_ptp::decode(frame, length, scan)) {
+      scan.time = uint16_t(micros() / 100);
+      sendUsbPtp(scan);
+    }
+  } else
+#endif
+  if (usbStream) {
+    fa401_ptp::Scan scan;
+    if (fa401_ptp::decode(frame, length, scan)) {
+      // 100 µs units, the unit the Precision Touchpad scan-time field wants.
+      scan.time = uint16_t(micros() / 100);
+      sendUsbScan(scan);
+    }
+  } else {
+    mouse.frame(frame, length);
+  }
   if (traceFrames && Serial.availableForWrite() >= 124) {
     static const char hex[]="0123456789ABCDEF";
     char line[128];
@@ -975,14 +1079,21 @@ void setup() {
   mouse.armOtaTrial();
 #endif
   gpio_config_t pins = {};
-  pins.pin_bit_mask = (1ULL << kClock) | (1ULL << kData) | (1ULL << kInterrupt);
+  pins.pin_bit_mask = (1ULL << kClock) | (1ULL << kData);
   pins.mode = GPIO_MODE_INPUT;
+  pins.pull_up_en = GPIO_PULLUP_ENABLE;
   gpio_config(&pins);
-#ifdef FA401_IRQ_BENCH
-  Serial.setTxBufferSize(2048);
+  gpio_config_t intrPin = {};
+  intrPin.pin_bit_mask = (1ULL << kInterrupt);
+  intrPin.mode = GPIO_MODE_INPUT;
+  gpio_config(&intrPin);
+#if defined(FA401_IRQ_BENCH) && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
+  Serial.setTxBufferSize(2048);  // HWCDC only; USBCDC in OTG builds has no TX buffer API.
 #endif
   Serial.begin(115200);
-#if defined(FA401_C_BATTERY) && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  Serial.printf("ptp sizes: descriptor=%u report=%u\n",
+                unsigned(sizeof(fa401_ptp::descriptor)), unsigned(fa401_ptp::size));
+#if defined(FA401_C_BATTERY) && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);  // Keep diagnostics off the HID critical path when running untethered.
 #endif
   Serial.setTimeout(150);
@@ -993,6 +1104,12 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(kInterrupt), touchIrqEdge, FALLING);
 #endif
   mouse.begin();
+#ifdef FA401_USB_PTP
+  const bool usbPtpRegistered = usbTouchpad.begin();
+  USB.begin();
+  Serial.printf("usb-ptp: registered=%u usb_descriptor=%u\n",
+                unsigned(usbPtpRegistered), unsigned(sizeof(fa401_ptp_descriptor)));
+#endif
 #ifdef FA401_IRQ_BENCH
   const bool pacerReady = pacer.begin(sendPacedPayload);
   if (!pacerReady) Serial.println("native: pace timer init failed");
@@ -1034,6 +1151,21 @@ static bool handleGainCommand(int c) {
 
 void loop() {
 #ifdef FA401_BLE_MOUSE
+  // The host bridge pings every 500 ms. Without it, fall back to Bluetooth so
+  // a closed host process cannot leave the pad dead.
+  if (usbStream && uint32_t(millis() - usbStreamPing) > 3000) {
+    usbStream = false;
+    mouse.reset();
+    Serial.println("usb-stream: timeout");
+  }
+#ifdef FA401_USB_PTP
+  const uint8_t usbMode = usbTouchpad.inputMode();
+  mouse.setUsbDiag(usbTouchpad.ready(), usbMode);
+  if (usbMode != reportedUsbMode) {
+    reportedUsbMode = usbMode;
+    Serial.printf("usb-ptp: input mode=%u\n", usbMode);
+  }
+#endif
   static uint32_t retryAt = 0;
 #if (ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE) || defined(FA401_IRQ_BENCH)
   if (Serial.available()) {
@@ -1058,8 +1190,49 @@ void loop() {
     }
 #endif
 #endif
+    if (command == 'p' || command == 'm') {
+      mouse.requestHostMode(command == 'p' ? 3 : 0);
+      Serial.printf("host mode=%u\n", command == 'p' ? 3u : 0u);
+      return;
+    }
+    if (command == 's') { mouse.printModeState(); return; }
+    if (command == 'u' || command == 'U') {
+      usbStream = command == 'u';
+      usbStreamPing = millis();
+      mouse.reset();
+      Serial.printf("usb-stream: %s\n", usbStream ? "on" : "off");
+      return;
+    }
+    if (command == 'k') {
+      usbStreamPing = millis();
+      return;
+    }
+    if (command == 't') {
+      // Deterministic single-contact sweep for bring-up without touching the pad.
+      usbStream = true;
+      usbStreamPing = millis();
+      Serial.println("usb-stream: synthetic");
+      for (unsigned i = 0; i < 250; ++i) {
+        fa401_ptp::Scan synthetic;
+        synthetic.count = 1;
+        synthetic.time = uint16_t(micros() / 100);
+        const unsigned x = 800 + (i % 100) * 20;
+        const unsigned y = 700 + (i / 100) * 300;
+        synthetic.contacts[0][0] = 0x13;
+        synthetic.contacts[0][1] = uint8_t(x);
+        synthetic.contacts[0][2] = uint8_t(x >> 8);
+        synthetic.contacts[0][3] = uint8_t(y);
+        synthetic.contacts[0][4] = uint8_t(y >> 8);
+        sendUsbScan(synthetic);
+        delay(4);
+      }
+      Serial.println("usb-stream: synthetic done");
+      return;
+    }
     if (command == '?') {
       Serial.printf("fa401-dev v1 raw=%u trace=%u ptp=%u auto=%u\n", !nativeTrial,traceFrames,mouse.precisionReady(),hostSelectsMode);
+      Serial.printf("ptp sizes: descriptor=%u report=%u\n",
+                    unsigned(sizeof(fa401_ptp::descriptor)), unsigned(fa401_ptp::size));
       status();
       Serial.printf("usb-status: watching=%u hw_hz=%u ble_interval_us=%lu\n", watching,
                     runtimeDevice && hardwareIndex < kHardwareModes ? kHardwareHz[hardwareIndex] : 0,
@@ -1084,6 +1257,7 @@ void loop() {
 #ifdef FA401_IRQ_BENCH
                || command == 'F' || command == 'M' || command == 'N' || command == 'H' || command == 'L'
                || command == 'P' || command == 'Q' || command == 'V' || command == 'B' || command == 'U' || command == 'K'
+               || command == 'W'
 #endif
     ) {
 #ifdef FA401_IRQ_BENCH
@@ -1100,6 +1274,8 @@ void loop() {
       nativeAddressUs = command == 'U' ? 4 : 16;
       pacer.setPeriodUs(command == 'Q' ? 7750 : command == 'V' ? 4167 : 7500);
       nativeTrial = nativePaced || command == 'M' || command == 'N' || command == 'H';
+      // W: 52-byte gesture path with the fastest software read timing, no pacer.
+      if (command == 'W') nativeTrial = false;
       nativeReader = nativePaced ? (command == 'B' ? 'H' : 'N') : command;
       if (command == 'K') nativeReader = 'K';
       nativePending = false;
@@ -1112,7 +1288,7 @@ void loop() {
       if (command == 'L') {
         traceAddress(0x15, kRiseTimeoutUs);
       }
-      if (command != 'T' && command != 'L' && nativeReader != 'H') hardwareIndex = kHardwareModes;
+      if (command != 'T' && command != 'L' && command != 'W' && nativeReader != 'H') hardwareIndex = kHardwareModes;
       Serial.printf("bench: requested=%c mode=%u\n", command, nativeTrial ? 0 : 3);
 #endif
       malformedStreak = inputFaultStreak = 0;

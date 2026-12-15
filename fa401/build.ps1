@@ -5,7 +5,8 @@ param(
     [string] $ArduinoCli='arduino-cli',
     [string] $ArduinoConfig,
     [string] $OutDir=(Join-Path $PSScriptRoot 'build'),
-    [string] $BuildCache
+    [string] $BuildCache,
+    [switch] $UsbPtp
 )
 $ErrorActionPreference='Stop'
 $out=(New-Item -ItemType Directory -Force -Path $OutDir).FullName
@@ -40,7 +41,8 @@ if ($Target -in 'All','Firmware') {
     [IO.File]::WriteAllText($serviceFile,$source.Replace($needle,$fix))
     [IO.File]::AppendAllText((Join-Path $local 'src/BLEDevice.h'),"`n#define FA401_DISTINCT_HID_REPORTS 1`n")
     $cliArgs+=@('compile','--library',$local)
-    $cliArgs+=@('--fqbn','esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=default,FlashMode=dio,USBMode=hwcdc,CDCOnBoot=cdc')
+    $usbMode = if ($UsbPtp) { 'USBMode=default' } else { 'USBMode=hwcdc' }
+    $cliArgs+=@('--fqbn',"esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=default,FlashMode=dio,$usbMode,CDCOnBoot=cdc")
     if ($BuildCache) { $cliArgs+=@('--build-path',$BuildCache) }
     $cliArgs+=@('--jobs','6','--output-dir',$out,(Join-Path $PSScriptRoot 'firmware/fa401_touchpad'))
     Invoke-Checked $ArduinoCli $cliArgs
