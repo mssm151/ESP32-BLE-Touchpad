@@ -1,6 +1,8 @@
-[English](readme.md) · 简体中文
+[English](README.upstream.md) · 简体中文
 
 # ESP32-BLE-Touchpad
+
+本仓库另有华硕 FA401WV 派生版本，完整说明见 [README.md](README.md)；装焊当前双层载板请看 [FA401-C-2L-EDGE 图文焊接手册](hardware/current/carrier/2-layer/右侧卧装电容版/README.md)。
 
 基于 ESP32-S3 SuperMini 和 Synaptics TM2334 的超薄蓝牙触摸板。内置彩色状态屏、两颗功能键和锂电池，支持蓝牙主机切换，外壳可 3D 打印。
 

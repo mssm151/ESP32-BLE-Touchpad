@@ -1,4 +1,4 @@
-English · [简体中文](README.zh-CN.md)
+English · [简体中文](README.upstream.zh-CN.md)
 
 # ESP32-BLE-Touchpad
 

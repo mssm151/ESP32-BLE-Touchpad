@@ -1,3 +1,3 @@
 # USB 网页控制台
 
-[查看指南](../../README.zh-CN.md#usb-网页控制台) · [English](../../readme.md#usb-web-console)
+[查看指南](../../README.upstream.zh-CN.md#usb-网页控制台) · [English](../../README.upstream.md#usb-web-console)
