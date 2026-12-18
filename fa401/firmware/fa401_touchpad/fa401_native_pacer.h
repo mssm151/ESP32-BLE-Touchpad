@@ -123,7 +123,12 @@ public:
       return false;
     }
     if (xTaskCreatePinnedToCore(run, "nativeTx", 4096, this, 3, &worker_,
-                                1 - xPortGetCoreID()) != pdPASS) {
+#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+                                0
+#else
+                                1 - xPortGetCoreID()
+#endif
+                                ) != pdPASS) {
       esp_timer_delete(timer_);
       timer_ = nullptr;
       vSemaphoreDelete(gate_);

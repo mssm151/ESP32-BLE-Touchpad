@@ -6,25 +6,54 @@ from pathlib import Path
 from statistics import median
 
 
+def timing(gaps):
+    if not gaps:
+        return None
+    ordered = sorted(gaps)
+    n = len(gaps)
+    span = sum(gaps)
+    return {
+        "intervals": n, "duration_s": round(span / 1000, 3),
+        "hz": round(1000 * n / span, 2) if span else None,
+        "median_ms": round(median(gaps), 3),
+        "p95_ms": round(ordered[(95*n - 1)//100], 3),
+        "max_ms": round(ordered[-1], 3),
+        "under_2ms_pct": round(100 * sum(g < 2 for g in gaps) / n, 2),
+        "at_least_12ms_pct": round(100 * sum(g >= 12 for g in gaps) / n, 2),
+    }
+
+
 def analyze(path):
     totals = {"packets": 0, "max_records": 0, "right_presses": 0, "right_releases": 0}
     previous_right = False
     last_id = last_xy = None
+    last_time = last_tick = None
+    host_gaps, board_gaps = [], []
     segment, runs = [], []
     with path.open(encoding="utf-8", newline="") as stream:
         for row in csv.DictReader(stream):
             raw = bytes.fromhex(row["report_hex"])
-            if len(raw) != 20 or raw[0] not in (4, 10):
-                raise ValueError("Expected a 20-byte FA401 HID contact report")
+            if len(raw) == 50 and raw[0] == 5:
+                ident, xy = raw[2:6], raw[6:10]
+            elif len(raw) == 20 and raw[0] in (4, 10):
+                ident, xy = raw[1] >> 4, raw[2:6]
+            else:
+                raise ValueError("Expected a 50-byte PTP or 20-byte legacy FA401 report")
             now = float(row["host_ms"])
-            count, right = raw[18], bool(raw[19] & 2)
+            tick = int.from_bytes(raw[-4:-2], "little")
+            count, right = raw[-2], bool(raw[-1] & 2)
             totals["packets"] += 1
             totals["max_records"] = max(totals["max_records"], count)
             totals["right_presses"] += right and not previous_right
             totals["right_releases"] += previous_right and not right
             previous_right = right
-            ident, xy = raw[1] >> 4, raw[2:6]
             valid = count == 1 and raw[1] & 3 == 3
+            # Adjacent down reports only. Keep stationary points and long host
+            # gaps; lift and multi-touch delimit runs. Scan Time wraps at 65536.
+            if valid and ident == last_id:
+                host_gaps.append(round(now - last_time, 3))
+                board_gaps.append(((tick - last_tick) & 0xffff) / 10)
+            last_time, last_tick = now, tick
             if segment and (not valid or ident != last_id or now-segment[-1] > 150):
                 runs.append(segment)
                 segment = []
@@ -51,6 +80,12 @@ def analyze(path):
                                "p95_ms": round(gaps[(95*len(gaps)-1)//100], 3) if gaps else None}
         break
     totals["longest_motion_s"] = round(max((r[-1]-r[0] for r in runs), default=0)/1000, 3)
+    totals["one_finger_host"] = timing(host_gaps)
+    totals["one_finger_firmware"] = timing(board_gaps)
+    totals["one_finger_batches_hz"] = (
+        round(1000 * sum(g >= 2 for g in host_gaps) / sum(host_gaps), 2)
+        if sum(host_gaps) else None
+    )
     return totals
 
 

@@ -241,7 +241,12 @@ static bool fa401TraceBegin() {
   using namespace fa401wire;
   if (!done.load(std::memory_order_acquire)) return false;
   if (!worker && xTaskCreatePinnedToCore(sample, "wireTrace", 3072, nullptr, 8, &worker,
-                                         1 - xPortGetCoreID()) != pdPASS) return false;
+#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+                                         0
+#else
+                                         1 - xPortGetCoreID()
+#endif
+                                         ) != pdPASS) return false;
   mhz = getCpuFrequencyMhz();
   done.store(false, std::memory_order_relaxed);
   ready.store(false, std::memory_order_relaxed);

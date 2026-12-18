@@ -1,7 +1,15 @@
 #include "fa401_config.h"
+#include "fa401_power.h"
 #include <Arduino.h>
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
+#include <esp_sleep.h>
+#ifdef CONFIG_PM_ENABLE
+#include <esp_pm.h>
+#endif
+#if defined(SOC_USB_SERIAL_JTAG_SUPPORTED) && SOC_USB_SERIAL_JTAG_SUPPORTED
+#include <driver/usb_serial_jtag.h>
+#endif
 #ifdef FA401_IRQ_BENCH
 #include "fa401_wire_trace.h"
 #include "fa401_fast_read.h"
@@ -33,6 +41,93 @@ struct WriteBitCheck {
 constexpr gpio_num_t kClock = GPIO_NUM_4;
 constexpr gpio_num_t kData = GPIO_NUM_5;
 constexpr gpio_num_t kInterrupt = GPIO_NUM_13;
+#ifdef FA401_C_BATTERY
+constexpr uint32_t kBootAwakeMs = 15000u;          // Keep USB-Serial awake right after boot for diagnostics.
+constexpr uint32_t kIdleLightMs = 1500u;           // 1.5 s idle -> arm Light Sleep (GPIO13 LOW wakes immediately).
+constexpr uint32_t kDeepSleepIdleMs = 900000u;     // 15 min connected idle on battery -> Deep Sleep
+constexpr uint32_t kDeepSleepUnconnMs = 600000u;   // 10 min disconnected on battery -> Deep Sleep
+uint32_t lastActivityMs = 0;
+uint32_t disconnectedSinceMs = 0;
+uint32_t serialHoldUntilMs = 0;
+fa401_power::UsbSession usbSession;
+#endif
+#ifdef CONFIG_PM_ENABLE
+esp_pm_lock_handle_t pmTouchLock = nullptr;
+esp_pm_lock_handle_t pmNoSleepLock = nullptr;
+bool pmNoSleepHeld = false;
+bool lightSleepArmed = false;
+bool pmUsbFast = false;
+volatile bool irqLevelMode = false;
+uint32_t diagLoops = 0;
+uint32_t diagIrqWakes = 0;
+
+struct PmCpuBoost {
+  bool locked = false;
+  PmCpuBoost() {
+    if (pmTouchLock && esp_pm_lock_acquire(pmTouchLock) == ESP_OK) locked = true;
+  }
+  ~PmCpuBoost() {
+    if (locked) esp_pm_lock_release(pmTouchLock);
+  }
+};
+
+static void setLightSleepReady(bool ready) {
+  if (ready == lightSleepArmed) return;
+  if (ready) {
+    // Only arm level-triggered GPIO13 light-sleep wakeup when INT is idle HIGH.
+    if (gpio_get_level(kInterrupt) == 0) return;
+    irqLevelMode = true;
+    gpio_set_intr_type(kInterrupt, GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable(kInterrupt, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    if (gpio_get_level(kInterrupt) == 0) {
+      // Touch arrived during transition: revert to edge mode and stay awake.
+      irqLevelMode = false;
+      gpio_wakeup_disable(kInterrupt);
+      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+      gpio_set_intr_type(kInterrupt, GPIO_INTR_NEGEDGE);
+      gpio_intr_enable(kInterrupt);
+      return;
+    }
+    lightSleepArmed = true;
+    if (pmNoSleepLock && pmNoSleepHeld) {
+      esp_pm_lock_release(pmNoSleepLock);
+      pmNoSleepHeld = false;
+    }
+  } else {
+    if (pmNoSleepLock && !pmNoSleepHeld) {
+      esp_pm_lock_acquire(pmNoSleepLock);
+      pmNoSleepHeld = true;
+    }
+    irqLevelMode = false;
+    gpio_wakeup_disable(kInterrupt);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    gpio_set_intr_type(kInterrupt, GPIO_INTR_NEGEDGE);
+    gpio_intr_enable(kInterrupt);
+    lightSleepArmed = false;
+  }
+}
+
+static void configurePm(bool usbFast) {
+  esp_pm_config_t pm = {};
+#ifdef FA401_USB_PTP
+  if (usbFast) {
+    // USB host active: run the panel fast-read loop at full CPU speed and
+    // suppress automatic Light Sleep. Restored to the battery profile when
+    // the USB host suspends or the cable is unplugged.
+    pm.max_freq_mhz = 240;
+    pm.min_freq_mhz = 240;
+    pm.light_sleep_enable = false;
+  } else
+#endif
+  {
+    pm.max_freq_mhz = 80;
+    pm.min_freq_mhz = 10;
+    pm.light_sleep_enable = true;
+  }
+  esp_pm_configure(&pm);
+}
+#endif
 i2c_master_bus_handle_t bus = nullptr;
 #ifdef FA401_BLE_MOUSE
 i2c_master_dev_handle_t runtimeDevice = nullptr;
@@ -66,6 +161,10 @@ SemaphoreHandle_t touchSem;
 portMUX_TYPE irqLock = portMUX_INITIALIZER_UNLOCKED;
 uint32_t irqAtUs = 0, irqEdges = 0, previousIrq = 0;
 void ARDUINO_ISR_ATTR touchIrqEdge() {
+#ifdef CONFIG_PM_ENABLE
+  // Prevent a level-triggered wake from storming before loop() restores edge mode.
+  if (irqLevelMode) gpio_intr_disable(kInterrupt);
+#endif
   portENTER_CRITICAL_ISR(&irqLock);
   irqAtUs = micros();
   ++irqEdges;
@@ -739,6 +838,9 @@ void recoverInput() {
   readTimingSelected = false;
   malformedStreak = 0;
   inputFaultStreak = 0;
+#ifdef FA401_C_BATTERY
+  lastActivityMs = millis();
+#endif
   watching = false;
   mouse.reset();
 }
@@ -751,6 +853,9 @@ bool padWrite(const char *name, const uint8_t *payload, size_t length) {
 }
 
 void startTouchWatch() {
+#ifdef CONFIG_PM_ENABLE
+  PmCpuBoost cpuBoost;
+#endif
   watching = false;
 #ifdef FA401_BLE_MOUSE
   // A prior initialization may have failed after selecting a hardware clock.
@@ -824,6 +929,9 @@ void startTouchWatch() {
 }
 
 void touchFrame() {
+#ifdef CONFIG_PM_ENABLE
+  PmCpuBoost cpuBoost;
+#endif
   uint8_t frame[52] = {};
 #ifdef FA401_BLE_MOUSE
 #ifdef FA401_IRQ_BENCH
@@ -997,6 +1105,9 @@ void touchFrame() {
   }
   malformedStreak = 0;
   inputFaultStreak = 0;
+#ifdef FA401_C_BATTERY
+  lastActivityMs = millis();
+#endif
 #ifdef FA401_USB_PTP
   // On ESP32-S3 OTG without VBUS sensing, unplugging the cable triggers USB
   // suspend rather than unmount, so tud_mounted() stays true until reboot.
@@ -1074,9 +1185,47 @@ void touchFrame() {
 #endif
 }
 
+static void configureStatusLedOff() {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  // On NoLogo ESP32-S3 SuperMini, GPIO48 feeds both LED1 (red LED -> 1k -> GND)
+  // and WS2812 DIN (LE1). Use hardware RMT for exact (0, 0, 0) WS2812 timing,
+  // immediately deinit RMT to release its PM lock, then hold GPIO48 LOW.
+  gpio_hold_dis(GPIO_NUM_48);
+  gpio_reset_pin(GPIO_NUM_48);
+#if defined(SOC_RMT_SUPPORTED) && SOC_RMT_SUPPORTED
+  rgbLedWrite(48, 0, 0, 0);
+  esp_rom_delay_us(300);
+  rmtDeinit(48);
+#endif
+  gpio_reset_pin(GPIO_NUM_48);
+  gpio_set_direction(GPIO_NUM_48, GPIO_MODE_OUTPUT);
+  gpio_pullup_dis(GPIO_NUM_48);
+  gpio_pulldown_dis(GPIO_NUM_48);
+  gpio_set_level(GPIO_NUM_48, 0);
+  gpio_sleep_sel_dis(GPIO_NUM_48);
+  gpio_sleep_set_direction(GPIO_NUM_48, GPIO_MODE_OUTPUT);
+  gpio_sleep_set_pull_mode(GPIO_NUM_48, GPIO_FLOATING);
+  gpio_hold_en(GPIO_NUM_48);
+#endif
+}
+
 void setup() {
+  configureStatusLedOff();
+#ifdef CONFIG_PM_ENABLE
+  // Official ESP-IDF Main-XTAL Power Management: 80 MHz locked during I2C/touch,
+  // 10 MHz min when idle, Automatic Light Sleep when idle.
+  esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "fa401-i2c", &pmTouchLock);
+  esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "fa401-active", &pmNoSleepLock);
+  if (pmNoSleepLock && esp_pm_lock_acquire(pmNoSleepLock) == ESP_OK) pmNoSleepHeld = true;
+  configurePm(false);
+#else
+  // Fallback for stock Arduino-ESP32 without CONFIG_PM_ENABLE.
+  setCpuFrequencyMhz(80);
+#endif
 #if defined(FA401_BLE_MOUSE) && defined(FA401_C_BATTERY)
   mouse.armOtaTrial();
+  lastActivityMs = millis();
+  disconnectedSinceMs = lastActivityMs;
 #endif
   gpio_config_t pins = {};
   pins.pin_bit_mask = (1ULL << kClock) | (1ULL << kData);
@@ -1087,10 +1236,20 @@ void setup() {
   intrPin.pin_bit_mask = (1ULL << kInterrupt);
   intrPin.mode = GPIO_MODE_INPUT;
   gpio_config(&intrPin);
+#ifdef CONFIG_PM_ENABLE
+  // Keep the panel bus and active-low wake input in their working state
+  // when CONFIG_PM_SLP_DISABLE_GPIO disconnects other pins in light sleep.
+  gpio_sleep_sel_dis(kClock);
+  gpio_sleep_sel_dis(kData);
+  gpio_sleep_sel_dis(kInterrupt);
+#endif
 #if defined(FA401_IRQ_BENCH) && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
   Serial.setTxBufferSize(2048);  // HWCDC only; USBCDC in OTG builds has no TX buffer API.
 #endif
   Serial.begin(115200);
+#ifdef FA401_BENCH_WAKE
+  if (esp_reset_reason() == ESP_RST_SW) Serial.println("pm: bench battery wake test");
+#endif
   Serial.printf("ptp sizes: descriptor=%u report=%u\n",
                 unsigned(sizeof(fa401_ptp::descriptor)), unsigned(fa401_ptp::size));
 #if defined(FA401_C_BATTERY) && ARDUINO_USB_CDC_ON_BOOT
@@ -1149,8 +1308,35 @@ static bool handleGainCommand(int c) {
 }
 #endif
 
+#if defined(FA401_BLE_MOUSE) && defined(FA401_C_BATTERY)
+static bool usbHostOnline() {
+#if defined(SOC_USB_SERIAL_JTAG_SUPPORTED) && SOC_USB_SERIAL_JTAG_SUPPORTED && defined(ARDUINO_USB_MODE) && (ARDUINO_USB_MODE == 1)
+  return usb_serial_jtag_is_connected();
+#elif defined(FA401_USB_PTP)
+  return usbTouchpad.hostReady();
+#else
+  return false;
+#endif
+}
+#endif
+
 void loop() {
 #ifdef FA401_BLE_MOUSE
+  mouse.ensureAdvertising();
+#ifdef FA401_USB_PTP
+  const bool usbHostActive = usbTouchpad.hostReady();
+#ifdef CONFIG_PM_ENABLE
+  if (usbHostActive != pmUsbFast) {
+    setLightSleepReady(false);
+    pmUsbFast = usbHostActive;
+    configurePm(pmUsbFast);
+    Serial.printf("pm: usb host=%u cpu=%u MHz\n",
+                  unsigned(usbHostActive), usbHostActive ? 240u : 80u);
+  }
+#endif
+#else
+  const bool usbHostActive = false;
+#endif
   // The host bridge pings every 500 ms. Without it, fall back to Bluetooth so
   // a closed host process cannot leave the pad dead.
   if (usbStream && uint32_t(millis() - usbStreamPing) > 3000) {
@@ -1170,6 +1356,11 @@ void loop() {
 #if (ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE) || defined(FA401_IRQ_BENCH)
   if (Serial.available()) {
     const int command = Serial.read();
+#ifdef FA401_C_BATTERY
+    if (command == '!') serialHoldUntilMs = 0;
+    else if (command != '\r' && command != '\n') serialHoldUntilMs = millis() + 60000u;
+    lastActivityMs = millis();
+#endif
     if (handleGainCommand(command)) return;
 #ifdef FA401_C_BATTERY
     if (command == 'o') mouse.printOtaCredentials();
@@ -1229,14 +1420,45 @@ void loop() {
       Serial.println("usb-stream: synthetic done");
       return;
     }
+#ifdef FA401_USB_PTP
+    if (command == 'j') {
+      // Synthetic 5-contact USB PTP sweep at the panel's 240 Hz cadence.
+      // Exercises the HID IN endpoint and host-side timing without a touch.
+      if (!usbTouchpad.ready()) {
+        Serial.println("usb-ptp: synthetic skipped (not ready)");
+        return;
+      }
+      Serial.printf("usb-ptp: synthetic start cpu_mhz=%u\n", getCpuFrequencyMhz());
+      uint32_t next = micros();
+      for (unsigned i = 0; i < 480; ++i) {
+        fa401_ptp::Scan synthetic;
+        synthetic.count = 1;
+        synthetic.time = uint16_t(micros() / 100);
+        const unsigned x = 800 + (i % 100) * 20;
+        const unsigned y = 700 + (i / 160) * 300;
+        synthetic.contacts[0][0] = 0x13;
+        synthetic.contacts[0][1] = uint8_t(x);
+        synthetic.contacts[0][2] = uint8_t(x >> 8);
+        synthetic.contacts[0][3] = uint8_t(y);
+        synthetic.contacts[0][4] = uint8_t(y >> 8);
+        sendUsbPtp(synthetic);
+        next += 4167u;
+        const int32_t wait = int32_t(next - micros());
+        if (wait > 0) delayMicroseconds(unsigned(wait));
+        else next = micros();
+      }
+      Serial.printf("usb-ptp: synthetic done cpu_mhz=%u\n", getCpuFrequencyMhz());
+      return;
+    }
+#endif
     if (command == '?') {
       Serial.printf("fa401-dev v1 raw=%u trace=%u ptp=%u auto=%u\n", !nativeTrial,traceFrames,mouse.precisionReady(),hostSelectsMode);
       Serial.printf("ptp sizes: descriptor=%u report=%u\n",
                     unsigned(sizeof(fa401_ptp::descriptor)), unsigned(fa401_ptp::size));
       status();
-      Serial.printf("usb-status: watching=%u hw_hz=%u ble_interval_us=%lu\n", watching,
+      Serial.printf("usb-status: watching=%u hw_hz=%u ble_interval_us=%lu cpu_mhz=%u\n", watching,
                     runtimeDevice && hardwareIndex < kHardwareModes ? kHardwareHz[hardwareIndex] : 0,
-                    (unsigned long)mouse.connectionIntervalUs());
+                    (unsigned long)mouse.connectionIntervalUs(), getCpuFrequencyMhz());
 #ifdef FA401_IRQ_BENCH
     } else if (nativePaced && (command == '+' || command == '-')) {
       pacer.setActive(false);
@@ -1353,9 +1575,93 @@ void loop() {
     startTouchWatch();
     retryAt = millis() + 2000;
   }
-  if (watching && !gpio_get_level(kInterrupt)) touchFrame();
+  if (watching && !gpio_get_level(kInterrupt)) {
+#ifdef CONFIG_PM_ENABLE
+    setLightSleepReady(false);
+#endif
+    ++diagIrqWakes;
+    touchFrame();
+  }
 #ifdef FA401_IRQ_BENCH
-  else xSemaphoreTake(touchSem, pdMS_TO_TICKS(1));
+  else {
+#ifdef FA401_C_BATTERY
+    const uint32_t nowMs = millis();
+    const bool bleConn = mouse.isConnected();
+    if (bleConn) disconnectedSinceMs = nowMs;
+    const bool usbHostConnected = usbHostOnline();
+    const bool usbOkPin = digitalRead(6) == HIGH;
+    const bool guardUsb = usbSession.update(nowMs, usbHostConnected, usbOkPin);
+    const bool usbPresent = usbOkPin || guardUsb;
+    const bool serialTerminalOpen =
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
+                                    bool(Serial) ||
+#endif
+                                    (serialHoldUntilMs != 0 && int32_t(nowMs - serialHoldUntilMs) < 0);
+    const bool idleSlow = watching && (nowMs - lastActivityMs) >= kIdleLightMs;
+    uint32_t connectedLimit = kDeepSleepIdleMs;
+#ifdef FA401_BENCH_WAKE
+    // One shortened cycle after OTA only, never after a touch or power reset.
+    if (esp_reset_reason() == ESP_RST_SW) connectedLimit = 30000u;
+#endif
+    const bool shouldDeepSleep = watching && !usbPresent && !usbHostActive &&
+                                 gpio_get_level(kInterrupt) &&
+                                 !mouse.otaBusy() && !serialTerminalOpen && !usbStream &&
+                                 fa401_power::deepSleepDue(bleConn, nowMs - lastActivityMs,
+                                   nowMs - disconnectedSinceMs, connectedLimit, kDeepSleepUnconnMs);
+    if (shouldDeepSleep) {
+#ifdef CONFIG_PM_ENABLE
+      setLightSleepReady(false);
+#endif
+      Serial.println("pm: entering deep sleep (touch GPIO13 to wake)");
+      Serial.flush();
+      // Recheck the bus and touch line after waiting for the disconnect.
+      // Never sleep without a working wake source or during a new OTA.
+      if (mouse.prepareSleep() && !mouse.otaBusy() && !usbHostOnline() &&
+          digitalRead(6) == LOW && gpio_get_level(kInterrupt) &&
+          // Automatic light sleep left a timer armed. The no-sleep lock
+          // stays held here, so idle cannot rearm it before deep sleep.
+          esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL) == ESP_OK &&
+          esp_sleep_enable_ext0_wakeup(kInterrupt, 0) == ESP_OK) {
+        esp_deep_sleep_start();
+      }
+      mouse.cancelSleep();
+      lastActivityMs = millis();
+      return;
+    }
+#ifdef CONFIG_PM_ENABLE
+    // A USB host still polls the CDC device with the terminal closed.
+    // VBUS alone (a charger) must not block battery-saving light sleep.
+    const bool allowLightSleep = idleSlow && nowMs >= kBootAwakeMs &&
+                                 mouse.isConnected() && !mouse.needsPeriodicPoll() &&
+                                 !usbHostActive &&
+                                 !serialTerminalOpen && !usbStream &&
+                                 !mouse.otaBusy() && gpio_get_level(kInterrupt);
+    setLightSleepReady(allowLightSleep);
+    const uint8_t diagFlags =
+      (uint8_t(watching) << 0) |
+      (uint8_t(idleSlow) << 1) |
+      (uint8_t(allowLightSleep) << 2) |
+      (uint8_t(lightSleepArmed) << 3) |
+      (uint8_t(serialTerminalOpen) << 4) |
+      (uint8_t(usbHostConnected) << 5) |
+      (uint8_t(bool(Serial)) << 6) |
+      (uint8_t(usbOkPin) << 7);
+    mouse.setPmDiag(diagFlags, ++diagLoops, diagIrqWakes);
+    const uint32_t waitMs = !idleSlow ? 1u :
+      (lightSleepArmed && !mouse.needsPeriodicPoll() && !serialTerminalOpen ?
+        ((bleConn && !usbPresent && nowMs - lastActivityMs < connectedLimit) ?
+          std::min<uint32_t>(30000u, connectedLimit - (nowMs - lastActivityMs)) : 30000u) : 250u);
+    const BaseType_t tookSem = xSemaphoreTake(touchSem, pdMS_TO_TICKS(waitMs));
+    if (lightSleepArmed && (tookSem == pdTRUE || gpio_get_level(kInterrupt) == 0)) {
+      setLightSleepReady(false);
+    }
+#else
+    xSemaphoreTake(touchSem, pdMS_TO_TICKS(idleSlow ? 250 : 1));
+#endif
+#else
+    xSemaphoreTake(touchSem, pdMS_TO_TICKS(1));
+#endif
+  }
 #else
   else delay(1);
 #endif

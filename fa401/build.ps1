@@ -52,6 +52,8 @@ if ($Target -in 'All','Capture') {
     Invoke-Checked 'g++' @('-std=c++17','-O2','-Wall','-Wextra','-Werror','-static',(Join-Path $PSScriptRoot 'tools/ptp-mode.cpp'),'-o',"$out/ptp-mode.exe",'-lhid','-lsetupapi')
 }
 if ($Target -eq 'Test') {
+    Invoke-Checked 'g++' @('-std=c++11','-Wall','-Wextra','-Werror','-pedantic',(Join-Path $PSScriptRoot 'tests/power.cpp'),'-o',"$out/power-test.exe")
+    Invoke-Checked "$out/power-test.exe" @()
     Invoke-Checked 'g++' @('-std=c++11','-Wall','-Wextra','-Werror','-pedantic',(Join-Path $PSScriptRoot 'tests/precision.cpp'),'-o',"$out/precision-test.exe")
     Invoke-Checked "$out/precision-test.exe" @()
     Invoke-Checked $csc @('/nologo','/codepage:65001',"/out:$out\trace-test.exe",(Join-Path $PSScriptRoot 'tests\TraceTest.cs'),$trace)

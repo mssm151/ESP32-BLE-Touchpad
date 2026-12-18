@@ -128,37 +128,65 @@ class Link:
             raise RuntimeError(f"OTA state {phase}, error {chr(raw[2]) if raw[2] else '-'}, bytes {offset}")
         return phase, offset, raw[3], raw[8:]
 
-    async def write(self, number, payload):
+    async def write(self, number, payload, response=True):
         from winrt.windows.devices.bluetooth.genericattributeprofile import GattWriteOption
         from winrt.windows.storage.streams import Buffer
 
         buf = Buffer(len(payload))
         buf.length = len(payload)
         memoryview(buf)[:] = payload
-        checked(await self.handles[number].write_value_with_result_async(buf, GattWriteOption.WRITE_WITH_RESPONSE),
-                "write OTA")
+        option = GattWriteOption.WRITE_WITH_RESPONSE if response else GattWriteOption.WRITE_WITHOUT_RESPONSE
+        checked(await self.handles[number].write_value_with_result_async(buf, option), "write OTA")
 
 
-async def upload(link, image, key):
+async def upload(link, image, key, response=False):
     _, _, old_slot, _ = await link.state()
     await link.write(2, b"S" + len(image).to_bytes(3, "little") + key)
     _, offset, _, _ = await link.state("W")
     if offset:
         raise RuntimeError("Transfer did not start at offset zero")
+    started = time.monotonic()
     try:
-        chunk = min(link.mtu - 7, 240)
-        print(f"MTU {link.mtu}, {len(image)} bytes, previous slot app{old_slot-16}", flush=True)
-        progress = 0
-        for i in range(0, len(image), chunk):
-            block = image[i:i+chunk]
-            await link.write(3, i.to_bytes(4, "little") + block)
-            percent = (i + len(block)) * 100 // len(image)
-            if percent >= progress + 10:
+        if response:
+            chunk = min(link.mtu - 7, 240)
+            print(f"MTU {link.mtu}, {len(image)} bytes, previous slot app{old_slot-16} (with response)", flush=True)
+            progress = 0
+            for i in range(0, len(image), chunk):
+                block = image[i:i+chunk]
+                await link.write(3, i.to_bytes(4, "little") + block, response=True)
+                percent = (i + len(block)) * 100 // len(image)
+                if percent >= progress + 10:
+                    _, accepted, _, _ = await link.state("W")
+                    if accepted != i + len(block):
+                        raise RuntimeError(f"Device accepted only {accepted} bytes")
+                    print(f"{percent}% ({time.monotonic()-started:.1f}s)", flush=True)
+                    progress = percent
+        else:
+            chunk = min(link.mtu - 7, 508)
+            window = 16384  # bytes sent per progress check; write-without-response pipelines
+            print(f"MTU {link.mtu}, {len(image)} bytes, previous slot app{old_slot-16}", flush=True)
+            pos = 0
+            stalled = 0
+            while pos < len(image):
+                sent = pos
+                end = min(pos + window, len(image))
+                while sent < end:
+                    block = image[sent:sent+chunk]
+                    await link.write(3, sent.to_bytes(4, "little") + block, response=False)
+                    sent += len(block)
                 _, accepted, _, _ = await link.state("W")
-                if accepted != i + len(block):
-                    raise RuntimeError(f"Device accepted only {accepted} bytes")
-                print(f"{percent}%", flush=True)
-                progress = percent
+                if accepted > sent:
+                    raise RuntimeError(f"Device accepted {accepted} bytes after sending {sent}")
+                if accepted <= pos:
+                    stalled += 1
+                    if stalled >= 8:
+                        raise RuntimeError(f"Upload stalled at {accepted} bytes")
+                    await asyncio.sleep(0.05)
+                    continue
+                stalled = 0
+                pos = accepted
+                percent = pos * 100 // len(image)
+                print(f"{percent}% ({time.monotonic()-started:.1f}s)", flush=True)
         await link.write(2, b"V")
         _, count, _, digest = await link.state("V")
         if digest != image[-32:] or count != len(image):
@@ -185,7 +213,12 @@ async def wireless(args):
                 result = checked(await link.handles[5].read_value_async(BluetoothCacheMode.UNCACHED), "read diagnostics")
                 print(bytes(result.value).decode("ascii"))
             return
-        old_slot = await upload(link, image, bytes.fromhex(credentials["key"]))
+        old_slot = await upload(link, image, bytes.fromhex(credentials["key"]),
+                                response=getattr(args, "write_response", False))
+    confirm_delay = getattr(args, "confirm_delay", 0.0)
+    if confirm_delay > 0:
+        print(f"Waiting {confirm_delay:g} s before trial verification connection", flush=True)
+        await asyncio.sleep(confirm_delay)
     last = "no response"
     confirmation_sent = False
     deadline = time.monotonic() + 100
@@ -216,7 +249,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("key").add_argument("port")
     commands.add_parser("status")
-    commands.add_parser("upload").add_argument("image", type=Path)
+    upload_cmd = commands.add_parser("upload")
+    upload_cmd.add_argument("image", type=Path)
+    upload_cmd.add_argument("--confirm-delay", type=float, default=0.0, metavar="SECONDS")
+    upload_cmd.add_argument("--write-response", action="store_true",
+                            help="legacy paced mode for firmware without Write Without Response")
     args = parser.parse_args()
     if args.command == "key":
         provision(args.port, args.key_file)

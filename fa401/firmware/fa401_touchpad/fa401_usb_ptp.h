@@ -107,6 +107,9 @@ public:
     // On ESP32-S3 OTG without VBUS sense, unplugging USB triggers suspend
     // rather than unmount, so tud_mounted() stays true while tud_ready()
     // (mounted && !suspended) drops to false within 3 ms.
+    // hostReady() covers any attached/receiving USB host (including CDC only);
+    // ready() additionally requires the PTP Input Mode written by Windows.
+    bool hostReady() const { return tud_ready(); }
     bool ready() const { return tud_ready() && mode == 3; }
 
     bool send(const uint8_t *report, size_t length) {

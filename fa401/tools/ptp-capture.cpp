@@ -93,11 +93,16 @@ static LRESULT CALLBACK receive(HWND window,UINT message,WPARAM w,LPARAM l) {
             double ms=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
             for (DWORD i=0;i<hid.dwCount;++i) {
                 const BYTE *p=hid.bRawData+i*hid.dwSizeHid;
-                if (hid.dwSizeHid<20 || (p[0]!=4 && p[0]!=10) || p[18]>5) { ++errors; continue; }
-                ++reports; starts+=p[18]!=0; maxContacts=std::max(maxContacts,unsigned(p[18]));
-                bool next=(p[19]&2)!=0; secondaryDown+=next && !right; right=next;
-                std::fprintf(record,"%.3f,%u,%u,%u,",ms,p[16]+256*p[17],p[18],p[19]);
-                for (unsigned j=0;j<20;++j) std::fprintf(record,"%02X",p[j]);
+                // Current 5-contact PTP: ID 5 + 49 bytes (scan time 46..47, count 48, button 49).
+                // Legacy 2-contact layout: ID 4/10, 20 bytes (scan time 16..17, count 18, buttons 19).
+                const bool ptp5=hid.dwSizeHid>=50 && p[0]==5;
+                const bool legacy=hid.dwSizeHid>=20 && (p[0]==4 || p[0]==10);
+                const unsigned at=ptp5 ? 46 : 16, size=ptp5 ? 50 : 20;
+                if ((!ptp5 && !legacy) || p[at+2]>5) { ++errors; continue; }
+                ++reports; starts+=p[at+2]!=0; maxContacts=std::max(maxContacts,unsigned(p[at+2]));
+                bool next=(p[at+3]&2)!=0; secondaryDown+=next && !right; right=next;
+                std::fprintf(record,"%.3f,%u,%u,%u,",ms,p[at]+256*p[at+1],p[at+2],p[at+3]);
+                for (unsigned j=0;j<size;++j) std::fprintf(record,"%02X",p[j]);
                 std::fputc('\n',record);
             }
         }

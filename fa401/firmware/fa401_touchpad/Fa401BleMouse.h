@@ -1,6 +1,8 @@
 #pragma once
 
 #include <Arduino.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
 #include <BLEDevice.h>
 #ifndef FA401_DISTINCT_HID_REPORTS
 #error "Build with fa401/build.ps1 to register each HOGP Report characteristic separately"
@@ -9,7 +11,16 @@
 #include <BLESecurity.h>
 #include <algorithm>
 #include <atomic>
+#ifdef CONFIG_PM_ENABLE
+#include <esp_pm.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#endif
 #include <Preferences.h>
+#include <host/ble_hs.h>
+#include <host/ble_gap.h>
+#include <host/ble_l2cap.h>
 #include <host/ble_hs.h>
 #include <nimble/ble.h>
 #include "fa401_gestures.h"
@@ -40,11 +51,45 @@ public:
 #ifdef FA401_C_BATTERY
   void printOtaCredentials() const { ota.printWiredCredentials(); }
   void armOtaTrial() { ota.armTrialBoot(); }
+  bool otaBusy() const { return ota.isBusy(); }
 #endif
   // Read queuedNotifications from the Arduino loop. It counts reports
   // accepted by NimBLE, including split moves and button changes.
   uint32_t queuedNotifications() const { return queued.load(); }
   uint32_t connectionIntervalUs() const { return unsigned(intervalUnits.load()) * 1250u; }
+  bool isConnected() const { return connection.load() != BLE_HS_CONN_HANDLE_NONE; }
+  // BLEDevice::startAdvertising() silently fails if the controller cannot
+  // start advertising (for example right after an EXT0 wake). Retry while
+  // disconnected so the device cannot get stranded until the next reset.
+  void ensureAdvertising() {
+    if (isConnected() || ble_gap_adv_active()) return;
+    const uint32_t now = millis();
+    if (lastAdvertisingCheck && now - lastAdvertisingCheck < 2000u) return;
+    lastAdvertisingCheck = now;
+    const bool started = BLEDevice::getAdvertising()->start();
+    if (!started || ++advertisingRetries > 1) {
+      Serial.printf("BLE advertising retry=%lu started=%u\n",
+                    (unsigned long)advertisingRetries, unsigned(started));
+    }
+  }
+  bool prepareSleep() {
+    // An ordinary disconnect starts advertising again. Do not offer Windows
+    // a new connection while entering deep sleep.
+    BLEDevice::getServer()->advertiseOnDisconnect(false);
+    BLEDevice::getAdvertising()->stop();
+    const uint16_t conn = connection.load();
+    if (conn != BLE_HS_CONN_HANDLE_NONE) {
+      ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+      // With latency 65 the next connection event may be ~495 ms away.
+      const uint32_t start = millis();
+      while (isConnected() && millis() - start < 1200u) delay(5);
+    }
+    return !isConnected();
+  }
+  void cancelSleep() {
+    BLEDevice::getServer()->advertiseOnDisconnect(true);
+    if (!isConnected()) BLEDevice::startAdvertising();
+  }
 #ifdef FA401_IRQ_BENCH
   void phyCommand(int command) {
     if (command == 'z') {
@@ -59,7 +104,24 @@ public:
 #endif
 
   void begin() {
+    // Deep sleep resumes the same image and the same report map. A full Service
+    // Changed indication on every wake would invalidate the host's GATT cache
+    // and can prevent Windows from reattaching the HID collection. Cold boots
+    // and OTA restarts retain the existing rediscovery behavior.
+    bootWake = esp_sleep_get_wakeup_cause();
+    announcedMap.store(esp_reset_reason() == ESP_RST_DEEPSLEEP);
+#ifdef FA401_C_BATTERY
+    // E: leave the controller uninitialized after the OTA reset. Only the
+    // pending slot takes this path. The rollback timer continues to run.
+    if (ota.isTrialBoot()) {
+      trialQuietMs = 10000u;
+      delay(trialQuietMs);
+    }
+#endif
     BLEDevice::init("FA401 Touchpad");
+    // +12 dB transmit power relative to the earlier -9 dBm setting.
+    BLEDevice::setPower(ESP_PWR_LVL_P3, ESP_BLE_PWR_TYPE_DEFAULT);
+    BLEDevice::setPower(ESP_PWR_LVL_P3, ESP_BLE_PWR_TYPE_ADV);
     BLESecurity security;
     security.setAuthenticationMode(true, false, true);
     BLEDevice::setSecurityCallbacks(this);
@@ -89,7 +151,7 @@ public:
     caps = hid->featureReport(7);
     caps->setValue(capsVal, sizeof(capsVal));
     caps->setCallbacks(this);
-    uint8_t initialMode = 0;
+    uint8_t initialMode = input ? 0 : 3;
     mode = hid->featureReport(4);
     mode->setValue(&initialMode, 1);
     mode->setCallbacks(this);
@@ -128,10 +190,10 @@ public:
     publishGain();
 #ifdef FA401_C_BATTERY
     pinMode(6, INPUT);  // USB_OK from the carrier comparator.
-    analogSetPinAttenuation(1, ADC_6db);
+    // Warm up ADC1 channel on GPIO1 with default 11 dB attenuation (matches calibration).
+    (void)analogReadMilliVolts(1);
     // BLE setup runs after the carrier rails rise. Allow the divider RC to settle.
     delay(50);
-    sampleBattery();
 #else
     hid->setBatteryLevel(100);  // Original USB-only bench build.
 #endif
@@ -145,6 +207,7 @@ public:
     hid->hidService()->start();
     hid->batteryService()->start();
     server->start();
+    sampleBattery();
 #else
     hid->startServices();
 #endif
@@ -161,12 +224,19 @@ public:
   // BLE callbacks only publish the state of the single host connection.
   void poll(bool sendPending = true) {
 #ifdef FA401_C_BATTERY
+    if (ota.restartCommitted()) {
+      // Keep the host callback free to send the ATT commit response.
+      // Reuse only the bounded link teardown, never enter deep sleep here.
+      delay(750);
+      prepareSleep();
+      esp_restart();
+    }
     const uint32_t now = millis();
     const bool usbNow = digitalRead(6);
     if (usbNow != usbWasPresent) {
       usbWasPresent = usbNow;
-      lastBatterySample = now - 29500u;  // Re-sample 0.5 s after USB plug/unplug.
-    } else if (now - lastBatterySample >= 30000u) {
+      lastBatterySample = now - 59500u;  // Re-sample 0.5 s after USB plug/unplug.
+    } else if (now - lastBatterySample >= 60000u) {
       sampleBattery();
     }
 #endif
@@ -218,8 +288,33 @@ public:
       scan={};
       reset();
     }
-    if (needsFastParams.load() && !parameterRequestSent && parameterAttempts < 2 &&
-        millis() - parameterRequestAt >= (parameterAttempts ? 2000u : 1500u))
+    // C experiment: give Windows HID-over-GATT initialization time to finish
+    // before the first connection parameter update request.
+    // Use L2CAP directly: with NimBLE MEM_OPTIMIZATION ble_gap_update_params
+    // can go through HCI_LE_CONNECTION_UPDATE and return HCI status 0x2A.
+    if (const uint32_t cb = l2capCbCount.exchange(0)) {
+      const int status = l2capCbStatus.load();
+      parameterRequestSent = false;
+      linkUpdateAccepted = (status == 0);
+      lastParamStatus.store(uint8_t(status));
+      parameterRequestAt = millis();
+      Serial.printf("BLE l2cap response status=%d count=%lu\n", status, (unsigned long)cb);
+    }
+    if (parameterRequestSent && millis() - parameterRequestAt >= 8000u) {
+      parameterRequestSent = false;
+      lastParamStatus.store(0xfd);  // local timeout marker
+      parameterRequestAt = millis();
+      Serial.println("BLE interval request timeout");
+    }
+    if (linkUpdateAccepted && millis() - parameterRequestAt >= 30000u) {
+      linkUpdateAccepted = false;
+      parameterRequestAt = millis();
+      Serial.println("BLE link update timeout");
+    }
+    static constexpr uint32_t retryDelayMs[] = {5000u, 3000u, 5000u, 10000u, 30000u, 30000u, 30000u, 30000u};
+    if (needsFastParams.load() && !parameterRequestSent && !linkUpdateAccepted &&
+        parameterAttempts < sizeof(retryDelayMs) / sizeof(retryDelayMs[0]) &&
+        millis() - parameterRequestAt >= retryDelayMs[parameterAttempts])
       requestFastConnection();
     if (sendPending && !precisionReady()) flushReports();
   }
@@ -229,6 +324,11 @@ public:
                   (unsigned)hostMode(), (unsigned)touchSubscribed.load(),
                   (unsigned)operatingTouch, (unsigned)subscribed.load(),
                   (unsigned)keysSubscribed.load());
+    Serial.printf("ptp-init quiet_ms=%u link_ms=%u read7=%u read8=%u write4=%u write6=%u first4_ms=%u first6_ms=%u\n",
+                  unsigned(trialQuietMs), unsigned(linkStartMs.load()),
+                  unsigned(capsReads.load()), unsigned(certReads.load()),
+                  unsigned(modeWrites.load()), unsigned(selectWrites.load()),
+                  unsigned(firstModeMs.load()), unsigned(firstSelectMs.load()));
   }
 
   // Serial-side override for PTP diagnostics; the host normally writes feature 3.
@@ -255,6 +355,14 @@ public:
   void setUsbDiag(bool ready, uint8_t modeValue) {
     usbPtpReady.store(ready);
     usbPtpMode.store(modeValue);
+  }
+  void setPmDiag(uint8_t flags, uint32_t loops, uint32_t irqWakes) {
+    pmFlags.store(flags);
+    pmLoops.store(loops);
+    pmIrqWakes.store(irqWakes);
+  }
+  bool needsPeriodicPoll() const {
+    return active && needsFastParams.load() && parameterAttempts < 8;
   }
   bool setGain(uint8_t value) {
     if (!validGain(value)) return false;
@@ -426,33 +534,133 @@ private:
   }
   std::atomic<uint32_t> validScans{0}, seenCounts{0}, rightClicks{0}, ptpPackets{0};
   std::atomic<uint32_t> capsReads{0}, certReads{0};
+  uint32_t trialQuietMs = 0;
+  std::atomic<uint32_t> linkStartMs{0}, modeWrites{0}, selectWrites{0};
+  std::atomic<uint32_t> firstModeMs{0}, firstSelectMs{0};
   std::atomic<bool> usbPtpReady{false};
   std::atomic<uint8_t> usbPtpMode{0};
+  std::atomic<uint8_t> pmFlags{0};
+  std::atomic<uint32_t> pmLoops{0}, pmIrqWakes{0};
+  static int txPowerLevelToDbm(esp_power_level_t lvl) {
+    switch (lvl) {
+      case ESP_PWR_LVL_N24: return -24;
+      case ESP_PWR_LVL_N21: return -21;
+      case ESP_PWR_LVL_N18: return -18;
+      case ESP_PWR_LVL_N15: return -15;
+      case ESP_PWR_LVL_N12: return -12;
+      case ESP_PWR_LVL_N9:  return -9;
+      case ESP_PWR_LVL_N6:  return -6;
+      case ESP_PWR_LVL_N3:  return -3;
+      case ESP_PWR_LVL_N0:  return 0;
+      case ESP_PWR_LVL_P3:  return 3;
+      case ESP_PWR_LVL_P6:  return 6;
+      case ESP_PWR_LVL_P9:  return 9;
+      case ESP_PWR_LVL_P12: return 12;
+      case ESP_PWR_LVL_P15: return 15;
+      case ESP_PWR_LVL_P18: return 18;
+      case ESP_PWR_LVL_P20: return 20;
+      default:              return -128;
+    }
+  }
+  static int appendPmDiag(char *buf, size_t cap, int pos) {
+    if (pos < 0 || size_t(pos) >= cap) return pos;
+#if defined(CONFIG_PM_ENABLE) && defined(CONFIG_PM_PROFILING)
+    char *dump = static_cast<char *>(calloc(1, 2048));
+    if (!dump) return pos;
+    FILE *stream = fmemopen(dump, 2047, "w");
+    if (stream) {
+      esp_pm_dump_locks(stream);
+      fclose(stream);
+    }
+    int sleepPct = -1;
+    unsigned long lsCnt = 0, lsRej = 0;
+    char locks[96]{};
+    size_t lpos = 0;
+    bool inLocks = false, inModes = false;
+    char *ctx = nullptr;
+    for (char *ln = strtok_r(dump, "\r\n", &ctx); ln; ln = strtok_r(nullptr, "\r\n", &ctx)) {
+      if (strstr(ln, "Total_count")) { inLocks = true; continue; }
+      if (strstr(ln, "Mode stats:")) { inLocks = false; continue; }
+      if (strstr(ln, "Time(%)") && !inLocks) { inModes = true; continue; }
+      if (strstr(ln, "Sleep stats:")) { inModes = false; continue; }
+      if (inLocks) {
+        char *c = nullptr;
+        char *name = strtok_r(ln, " \t", &c);
+        char *type = strtok_r(nullptr, " \t", &c);
+        char *arg = strtok_r(nullptr, " \t", &c);
+        char *act = strtok_r(nullptr, " \t", &c);
+        char *tot = strtok_r(nullptr, " \t", &c);
+        char *tus = strtok_r(nullptr, " \t", &c);
+        char *pct = strtok_r(nullptr, " \t", &c);
+        (void)type; (void)arg; (void)tus;
+        if (name && act && tot && pct) {
+          const int a = atoi(act);
+          const int p = atoi(pct);
+          if (a > 0 || p > 0) {
+            const int n = strcmp(name, "bt") == 0
+              ? snprintf(locks + lpos, sizeof(locks) - lpos, "%s%s:%d%s(%s)",
+                         lpos ? "," : "", name, p, a ? "*" : "", tot)
+              : snprintf(locks + lpos, sizeof(locks) - lpos, "%s%s:%d%s",
+                         lpos ? "," : "", name, p, a ? "*" : "");
+            if (n > 0 && size_t(n) < sizeof(locks) - lpos) lpos += size_t(n);
+          }
+        }
+      } else if (inModes && strncmp(ln, "SLEEP", 5) == 0) {
+        const char *p = strrchr(ln, ' ');
+        if (p) sleepPct = atoi(p + 1);
+      } else if (strncmp(ln, "light_sleep_counts:", 19) == 0) {
+        sscanf(ln, "light_sleep_counts:%lu light_sleep_reject_counts:%lu", &lsCnt, &lsRej);
+      }
+    }
+    free(dump);
+    const int n = snprintf(buf + pos, cap - size_t(pos), " ls=%d/%lu/%lu lk=%s",
+                           sleepPct, lsCnt, lsRej, lpos ? locks : "-");
+    if (n > 0) pos += n;
+#endif
+    return pos;
+  }
   void onRead(BLECharacteristic *which, ble_gap_conn_desc *) override {
     if (which==captureLease) { publishGain(); traceUntil.store(millis()+6000u); return; }
     if (which==caps) { ++capsReads; return; }
     if (which==cert) { ++certReads; return; }
     if (which!=ota.diagnostic) return;
-    char buf[240];
-    snprintf(buf,sizeof(buf),"mode=%u sub=%u select=%u scans=%lu pkts=%lu mask=%lu itvl=%lu msub=%u ksub=%u usb=%u/%u bat=%d/%d/%d uok=%u",
+    char buf[300];
+    const uint16_t connHandle = connection.load();
+#if defined(ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5) && SOC_BLE_SUPPORTED
+    const esp_power_level_t txLvl = connHandle == BLE_HS_CONN_HANDLE_NONE
+      ? esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_DEFAULT)
+      : esp_ble_tx_power_get_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_CONN, connHandle);
+    const int txDbm = txPowerLevelToDbm(txLvl);
+#else
+    const int txDbm = BLEDevice::getPower(ESP_BLE_PWR_TYPE_DEFAULT);
+#endif
+    const int pos = snprintf(
+      buf, sizeof(buf),
+      "mode=%u sub=%u select=%u scans=%lu pkts=%lu mask=%lu itvl=%lu lat=%u/%u/%u txp=%d msub=%u ksub=%u usb=%u/%u bat=%d/%d/%d uok=%u pm=%02x/%lu/%lu wake=%u rst=%u up=%lu links=%lu",
       (unsigned)hostMode(),(unsigned)touchSubscribed.load(),(unsigned)surfaceButtons.load(),
       (unsigned long)validScans.load(),(unsigned long)ptpPackets.load(),(unsigned long)seenCounts.load(),
       (unsigned long)connectionIntervalUs(),
+      (unsigned)latencyUnits.load(),(unsigned)parameterAttempts,(unsigned)lastParamStatus.load(),
+      txDbm,
       (unsigned)subscribed.load(),(unsigned)keysSubscribed.load(),
       (unsigned)usbPtpReady.load(),(unsigned)usbPtpMode.load(),
-      lastBatMv.load(),lastAdcMv.load(),lastBatPct.load(),(unsigned)digitalRead(6));
+      lastBatMv.load(),lastAdcMv.load(),lastBatPct.load(),(unsigned)digitalRead(6),
+      (unsigned)pmFlags.load(),(unsigned long)pmLoops.load(),(unsigned long)pmIrqWakes.load(),
+      (unsigned)bootWake, (unsigned)esp_reset_reason(), (unsigned long)(millis()/1000u), (unsigned long)linkCount.load());
+    appendPmDiag(buf, sizeof(buf), pos);
+    buf[sizeof(buf) - 1] = '\0';
     which->setValue(buf);
   }
   BLECharacteristic *touch=nullptr, *mode=nullptr, *selective=nullptr, *caps=nullptr, *cert=nullptr;
   std::atomic<bool> touchSubscribed{false}, announcedMap{false};
-  // A CCCD subscription alone does not enable Windows PTP cursor processing.
-  // Keep local gesture translation until the host explicitly selects PTP.
+  // Default PTP-only builds to Precision mode when a host re-subscribes on
+  // reconnect without rewriting Feature 4, while still honoring explicit 0/3 writes.
   static constexpr uint8_t unspecified=0xff;
-  std::atomic<uint8_t> requestedMode{0};  // Host selects PTP with feature 3.
+  std::atomic<uint8_t> requestedMode{unspecified};  // Host selects PTP with feature 3.
   std::atomic<uint32_t> lastModeWrite{0};
   uint8_t hostMode() const {
     uint8_t requested=requestedMode.load();
-    return requested==unspecified ? 0 : requested;
+    return requested==unspecified ? (input ? 0 : 3) : requested;
   }
   std::atomic<uint8_t> surfaceButtons{3};
   fa401_ptp::AnchorTap anchor;
@@ -481,12 +689,14 @@ private:
     if (n!=1 && !(n==2 && p[0]==id)) return;
     const uint8_t v=p[n-1];
     if (which==selective) {
+      if (selectWrites.fetch_add(1)==0) firstSelectMs.store(millis()-linkStartMs.load());
       uint8_t selection=v&3;
       surfaceButtons.store(selection);
       selective->setValue(&selection,1);
       return;
     }
     if (which!=mode) return;
+    if (modeWrites.fetch_add(1)==0) firstModeMs.store(millis()-linkStartMs.load());
     uint8_t value=v==3 ? 3 : 0;
     requestedMode.store(value);
     mode->setValue(&value,1);
@@ -522,7 +732,10 @@ private:
     lastBatPct.store(level);
     if (level >= 0 && level != batteryPercent) hid->setBatteryLevel(level);
     batteryPercent = level;
-    Serial.printf("battery: adc=%d mV, raw=%d mV, bat=%d mV, level=%d\n", adcMv, rawMv, filteredBatMv, level);
+#if defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
+    if (bool(Serial))
+#endif
+      Serial.printf("battery: adc=%d mV, raw=%d mV, bat=%d mV, level=%d\n", adcMv, rawMv, filteredBatMv, level);
   }
 #endif
 #ifdef FA401_IRQ_BENCH
@@ -532,13 +745,19 @@ private:
   Fa401Gestures gestures;
   std::atomic<bool> encrypted{false}, subscribed{false}, linkChanged{false};
   std::atomic<uint16_t> connection{BLE_HS_CONN_HANDLE_NONE};
-  std::atomic<uint16_t> intervalUnits{0};
+  std::atomic<uint16_t> intervalUnits{0}, latencyUnits{0};
+  std::atomic<uint32_t> linkCount{0};
+  esp_sleep_wakeup_cause_t bootWake = ESP_SLEEP_WAKEUP_UNDEFINED;
+  std::atomic<uint8_t> lastParamStatus{0};
   std::atomic<bool> needsFastParams{false};
   std::atomic<uint32_t> connectedParams{0}, updatedParams{0};
   bool active = false, syncButtons = false, parameterRequestSent = false;
+  bool linkUpdateAccepted = false;
   uint8_t currentButtons = 0, tapButton = 0, parameterAttempts = 0;
-  std::atomic<uint32_t> queued{0};
+  std::atomic<uint32_t> queued{0}, l2capCbCount{0};
+  std::atomic<int8_t> l2capCbStatus{0};
   uint32_t parameterRequestAt = 0;
+  uint32_t lastAdvertisingCheck = 0, advertisingRetries = 0;
   int pendingX = 0, pendingY = 0, pendingWheel = 0, pendingPan = 0;
 
   static int accumulate(int total, int delta) {
@@ -579,12 +798,31 @@ private:
     }
   }
 
+  static void linkUpdateL2capCb(uint16_t, int status, void *arg) {
+    auto *self = static_cast<Fa401BleMouse *>(arg);
+    self->l2capCbStatus.store(int8_t(status));
+    self->l2capCbCount.fetch_add(1);
+  }
+
   void requestFastConnection() {
     ++parameterAttempts;
     parameterRequestAt = millis();
-    parameterRequestSent = BLEDevice::getServer()->requestConnParams(connection.load(), 6, 6, 0, 400);
-    Serial.printf("BLE interval request 7500 us, latency 0: %s attempt=%u/2\n",
-                  parameterRequestSent ? "sent" : "failed", unsigned(parameterAttempts));
+    linkUpdateAccepted = false;
+    // 7.5 ms interval (6 units) + Slave Latency 100:
+    // full active report rate and uniform per-event pacing.
+    const uint16_t targetInterval = 6;
+    const uint16_t targetLatency = 100;
+    const uint16_t targetTimeout = 500;
+    struct ble_l2cap_sig_update_params lp = {};
+    lp.itvl_min = targetInterval;
+    lp.itvl_max = targetInterval;
+    lp.slave_latency = targetLatency;
+    lp.timeout_multiplier = targetTimeout;
+    const int rc = ble_l2cap_sig_update(connection.load(), &lp, linkUpdateL2capCb, this);
+    parameterRequestSent = (rc == 0);
+    if (rc != 0) lastParamStatus.store(0xfe);
+    Serial.printf("BLE l2cap request 7500 us lat=%u rc=%d attempt=%u\n",
+                  unsigned(targetLatency), rc, unsigned(parameterAttempts));
   }
 
   // Interval (6..3200) and peripheral latency (0..499) fit in 12 bits each.
@@ -602,27 +840,45 @@ private:
     const uint8_t status = updated >> 24;
     Serial.printf("BLE interval_us=%u latency=%u update_status=%u\n",
                   unsigned(updated & 0xfff) * 1250, unsigned((updated >> 12) & 0xfff), unsigned(status));
-    if (parameterAttempts == 1 && parameterRequestSent &&
-        (status == BLE_ERR_DIFF_TRANS_COLL || status == BLE_ERR_LMP_COLLISION)) {
-      parameterRequestSent = false;
-      parameterRequestAt = millis();  // Let the competing link procedure finish.
-    }
+    // An LL update complete (or rejection) resolves the pending attempt.
+    parameterRequestSent = false;
+    linkUpdateAccepted = false;
+    parameterRequestAt = millis();
   }
   void onConnect(BLEServer *, ble_gap_conn_desc *desc) override {
+    linkStartMs.store(millis());
+    capsReads.store(0);
+    certReads.store(0);
+    modeWrites.store(0);
+    selectWrites.store(0);
+    firstModeMs.store(0);
+    firstSelectMs.store(0);
+    ++linkCount;
 #ifdef FA401_IRQ_BENCH
     linkDiag.onConnect(desc->conn_handle);
 #endif
     connection.store(desc->conn_handle);
+#if defined(ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5) && SOC_BLE_SUPPORTED
+    esp_ble_tx_power_set_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_CONN, desc->conn_handle, ESP_PWR_LVL_P3);
+#endif
     intervalUnits.store(desc->conn_itvl);
-    needsFastParams.store(desc->conn_itvl != 6 || desc->conn_latency != 0);
+    latencyUnits.store(desc->conn_latency);
+    lastParamStatus.store(0);
+    parameterRequestSent = false;
+    linkUpdateAccepted = false;
+    l2capCbCount.store(0);
+    needsFastParams.store(desc->conn_itvl != 6 || desc->conn_latency != 100);
     connectedParams.store(linkParams(desc->conn_itvl, desc->conn_latency));
   }
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 12)
   void onConnParamsUpdate(uint16_t handle, uint16_t interval, uint16_t latency, uint16_t, uint8_t status) override {
     if (handle != connection.load()) return;
     // The core supplies a fresh ble_gap_conn_find snapshot, including when
     // the central rejects a request and keeps its existing interval.
     intervalUnits.store(interval);
-    needsFastParams.store(interval != 6 || latency != 0);
+    latencyUnits.store(latency);
+    lastParamStatus.store(status);
+    needsFastParams.store(interval != 6 || latency != 100);
     updatedParams.store(linkParams(interval, latency, status));
   }
   bool onSecurityRequest() override { return true; }
@@ -630,6 +886,13 @@ private:
     encrypted.store(status == 0 && desc->sec_state.encrypted);
     if (encrypted.load() && !announcedMap.exchange(true)) ble_svc_gatt_changed(1,0xffff);
   }
+#else
+  bool onSecurityRequest() override { return true; }
+  void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
+    encrypted.store(desc && desc->sec_state.encrypted);
+    if (encrypted.load() && !announcedMap.exchange(true)) ble_svc_gatt_changed(1,0xffff);
+  }
+#endif
   void onSubscribe(BLECharacteristic *which, ble_gap_conn_desc *desc, uint16_t value) override {
     encrypted.store(desc->sec_state.encrypted);
     if (which==input) subscribed.store(value & 1);
@@ -651,6 +914,11 @@ private:
     connectedParams.store(0);
     updatedParams.store(0);
     intervalUnits.store(0);
+    latencyUnits.store(0);
+    lastParamStatus.store(0);
+    parameterRequestSent = false;
+    linkUpdateAccepted = false;
+    l2capCbCount.store(0);
     needsFastParams.store(false);
     encrypted.store(false);
     subscribed.store(false);
@@ -658,8 +926,8 @@ private:
     debugSubscribed.store(false);
     traceUntil.store(0);
     touchSubscribed.store(false);
-    requestedMode.store(0);
-    uint8_t initial=0;
+    requestedMode.store(unspecified);
+    uint8_t initial = input ? 0 : 3;
     mode->setValue(&initial,1);
     uint8_t both=3;
     surfaceButtons.store(both);
